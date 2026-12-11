@@ -78,6 +78,10 @@ except ImportError:
 class Qwen4Error(_BaseError):
     """Engine or C ABI error raised by the Qwen4 native runtime."""
 
+    def __init__(self, message: str, *, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
+
 
 # ---- Constants matching qwen4_capi.h --------------------------------------------------------------------------------
 ABI_VERSION = 1
@@ -950,7 +954,7 @@ class Qwen4Engine:
                 self._doubtful = True
             detail = self.lib.last_error()
             msg = f"{op} failed (code {rc})" + (f": {detail}" if detail else "")
-            error = Qwen4Error(msg)
+            error = Qwen4Error(msg, status=rc)
             if recover:
                 self._reset_after_error(error)
             raise error
@@ -1652,7 +1656,16 @@ class Qwen4Engine:
         k = len(cand.tokens)
         if k == len(ids):
             if self._last_pred is None or (self._suppress_set and int(self._last_pred) in self._suppress_set):
-                lg = self.get_logits(copy=False)
+                try:
+                    lg = self.get_logits(copy=False)
+                except Qwen4Error as ex:
+                    if ex.status != STATUS_ERR_UNSUPPORTED:
+                        raise
+                    k -= 1
+                    if not self.truncate(k):
+                        self.reset()
+                        k = 0
+                    return self.prefill(ids[k:]), k
                 self._last_pred = int(np.argmax(lg))
             cache.stats["exact_hits"] += 1
             return int(self._last_pred), k
@@ -1715,7 +1728,10 @@ class Qwen4Engine:
             return True
 
     def get_logits(self, *, copy: bool = True) -> np.ndarray:
-        """Retrieve FP32 logits ``[vocab_size]`` for the most recent prefill/step."""
+        """Retrieve FP32 logits ``[vocab_size]`` for the current frontier.
+
+        Raises :class:`Qwen4Error` with ``STATUS_ERR_UNSUPPORTED`` when the state has no logits.
+        """
         with self._lock:
             self._need_open()
             rc = int(self._f["yskn_q4_get_logits"](self._handle, _f32_ptr(self._logits_buf), int(self.vocab_size)))
