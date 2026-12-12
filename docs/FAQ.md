@@ -525,7 +525,7 @@ RTX 3090 (24 GB, Linux), quality model, 0.6.0, greedy: 3 conversations taking tu
 | 87,040 tokens (`--max-ctx 95232`) | without the option | 498.3 s | 82.4 to 82.5 s (read again) | 22,888 MiB |
 | | `--conv-cache-mib 8192` | 254.5 s | 0.44 to 1.14 s | 22,872 MiB |
 
-**Qwen4-35B-A3B.** The Qwen4 server answers one request at a time, so it has one place. With `--conv-cache-mib N`, when a request for another conversation comes, the conversation in the engine (1,024 tokens or more) is copied to host memory first, and when it comes back it is copied back bit for bit and only the new part of its prompt is read. The same option, the same policy and the same `/health` `conv_cache`:
+**Qwen4-35B-A3B.** The Qwen4 server answers one request at a time, so it has one place. With `--conv-cache-mib N`, when a request for another conversation comes, the outgoing text state (1,024 tokens or more) is copied to host memory. Where the live checkpoint allows it, Qwen4 saves at the end of the prompt, before the generated reply. This lets an agent restore the exact prompt prefix even if it sends back the reply in a different form. The same option, the same policy and the same `/health` `conv_cache`:
 
 ```bat
 yasakani serve --model-dir ./models/qwen4-35b-a3b --conv-cache-mib 8192
