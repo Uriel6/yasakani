@@ -235,7 +235,7 @@ inline uint64_t q4_ckpt_device_bytes(const Q4StateConfig& c) {
 
 inline constexpr int32_t kQ4CkptPromptRingSlots = 3;
 inline constexpr int32_t kQ4CkptTotalSlots      = 4;
-inline constexpr int32_t kQ4CkptMaxReplayTokens = 4096;
+inline constexpr int32_t kQ4CkptMaxReplayFromZero = 4096;
 inline constexpr int32_t kQ4CkptRollingStride   = 128;
 inline constexpr int32_t kQ4CkptPromptTailGuard = 8;
 
@@ -263,14 +263,13 @@ struct Q4CheckpointSlotMeta {
 };
 
 // Pick the valid checkpoint slot with the largest `slot.pos <= new_pos` whose configuration
-// and live prefix hash match, and whose replay distance `(new_pos - slot.pos)` is within
-// `max_replay` and covered by `[history_base_pos .. history_end_pos)`.
+// and live prefix hash match, and whose replay tokens are covered by
+// `[history_base_pos .. history_end_pos)`. The latest slot minimizes replay.
 // Returns slot index in `[0, n_slots)` or `-1` if no slot can reach `new_pos`.
 template <class PrefixHashFn>
 inline int q4_select_checkpoint_slot(const Q4CheckpointSlotMeta* slots,
                                      int n_slots,
                                      int32_t new_pos,
-                                     int32_t max_replay,
                                      int32_t history_base_pos,
                                      int32_t history_end_pos,
                                      uint64_t cur_steer_hash,
@@ -286,9 +285,7 @@ inline int q4_select_checkpoint_slot(const Q4CheckpointSlotMeta* slots,
     if (s.steer_hash != cur_steer_hash) continue;
     if (s.loop_passes != cur_loop_passes) continue;
     if (s.loop_omega_bits != cur_loop_omega_bits) continue;
-    const int32_t gap = new_pos - s.pos;
-    if (gap > max_replay) continue;
-    if (gap > 0 && (s.pos < history_base_pos || new_pos > history_end_pos)) continue;
+    if (s.pos < new_pos && (s.pos < history_base_pos || new_pos > history_end_pos)) continue;
     if (!prefix_hash_ok(s.pos, s.prefix_hash)) continue;
     if (s.pos > best_pos) {
       best_pos = s.pos;

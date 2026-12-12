@@ -6027,12 +6027,12 @@ bool EngineQwen4::truncate(int32_t new_pos) {
     metas[i] = ckpt_slots_[static_cast<size_t>(i)].meta;
   }
   const int best_idx = q4_select_checkpoint_slot(
-      metas, kQ4CkptTotalSlots, new_pos, kQ4CkptMaxReplayTokens,
+      metas, kQ4CkptTotalSlots, new_pos,
       fed_history_base_pos_, hist_end_pos,
       cfg.steer_hash, cfg.loop_passes, cfg.loop_omega_bits,
       [&](int32_t p, uint64_t ph) { return prefix_hash_matches(p, ph); });
   if (best_idx < 0) {
-    if (new_pos <= kQ4CkptMaxReplayTokens && fed_history_base_pos_ == 0 && new_pos <= hist_end_pos) {
+    if (new_pos <= kQ4CkptMaxReplayFromZero && fed_history_base_pos_ == 0 && new_pos <= hist_end_pos) {
       std::vector<int32_t> replay_from_zero(
           fed_history_.begin(), fed_history_.begin() + static_cast<ptrdiff_t>(new_pos));
       reset();

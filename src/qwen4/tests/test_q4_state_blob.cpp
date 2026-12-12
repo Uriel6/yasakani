@@ -348,29 +348,45 @@ int main() {
     };
 
     // 1. Exact prompt-boundary hit (e.g. `<think>...` stripped back to prompt end 4800): 0 replay tokens!
-    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 2);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 2);
     // 2. `<think>\n` matched 2 tokens past prompt end (4802): picks slot 2 (4800) for 2-token replay!
-    CHECK(q4_select_checkpoint_slot(slots, 4, 4802, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 2);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4802, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 2);
     // 3. DFlash2 S9_ROLLBACK_SYNC mid-burst rewind to 5080: picks rolling slot 3 (5056) for 24-token replay!
-    CHECK(q4_select_checkpoint_slot(slots, 4, 5080, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 3);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 5080, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 3);
     // 4. OpenCode compaction.prune editing Turn 2 back to 2450: picks ring slot 1 (2400) for 50-token replay!
-    CHECK(q4_select_checkpoint_slot(slots, 4, 2450, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 1);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 2450, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 1);
     // 5. Cross-conversation switch sharing only 300-token system prompt (< oldest slot 1000): returns -1 -> ConvCache!
-    CHECK(q4_select_checkpoint_slot(slots, 4, 300, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == -1);
-    // 6. Replay distance exceeding kQ4CkptMaxReplayTokens (4096): rejected (-1), exact boundary 1000+4096=5096 accepted!
-    Q4CheckpointSlotMeta single = make_slot(1000, 0x1111ULL);
-    CHECK(q4_select_checkpoint_slot(&single, 1, 5096, kQ4CkptMaxReplayTokens, 0, 6000, 0ULL, 1, 0, live_ph_ok) == 0);
-    CHECK(q4_select_checkpoint_slot(&single, 1, 5097, kQ4CkptMaxReplayTokens, 0, 6000, 0ULL, 1, 0, live_ph_ok) == -1);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 300, 0, 5100, 0ULL, 1, 0, live_ph_ok) == -1);
+    // 6. A long turn diverges 6,000 tokens after its prompt, before the latest rolling slot.
+    //    Still reuse the nearest matching prompt checkpoint instead of re-reading the full prompt.
+    Q4CheckpointSlotMeta long_turn[kQ4CkptTotalSlots] = {
+        make_slot(99000, 0x1111ULL), make_slot(100000, 0x2222ULL),
+        make_slot(100128, 0xDEADULL), make_slot(106944, 0x4444ULL),
+    };
+    auto long_ph_ok = [](int32_t pos, uint64_t ph) {
+      return (pos == 99000 && ph == 0x1111ULL) || (pos == 100000 && ph == 0x2222ULL) ||
+             (pos == 106944 && ph == 0x4444ULL);
+    };
+    auto select_long = [&](int32_t pos, int32_t hist_base, int32_t hist_end) {
+      return q4_select_checkpoint_slot(long_turn, kQ4CkptTotalSlots, pos,
+                                       hist_base, hist_end, 0ULL, 1, 0, long_ph_ok);
+    };
+    CHECK(select_long(104096, 0, 107000) == 1);
+    CHECK(select_long(104097, 0, 107000) == 1);
+    CHECK(select_long(106000, 0, 107000) == 1);
+    CHECK(select_long(106000, 100001, 107000) == -1);
+    CHECK(select_long(106000, 0, 105999) == -1);
+    CHECK(select_long(106950, 0, 107000) == 3);
     // 7. Changing steer_hash or loop_omega_bits invalidates slots cleanly
-    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, kQ4CkptMaxReplayTokens, 0, 5100, 0x99ULL, 1, 0, live_ph_ok) == -1);
-    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 123, live_ph_ok) == -1);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, 0, 5100, 0x99ULL, 1, 0, live_ph_ok) == -1);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, 0, 5100, 0ULL, 1, 123, live_ph_ok) == -1);
     // 8. Overwritten branch prefix_hash mismatch rejects stale higher slot and falls back to valid ancestor slot
     slots[3].prefix_hash = 0xDEADULL;  // stale branch at 5056
-    CHECK(q4_select_checkpoint_slot(slots, 4, 5080, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 2);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 5080, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 2);
     // 9. History base pos guard (e.g. after state_restore with hybrid_on=0 at base_pos=4800)
-    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, kQ4CkptMaxReplayTokens, 4800, 4850, 0ULL, 1, 0, live_ph_ok) == 2);
-    CHECK(q4_select_checkpoint_slot(slots, 4, 4820, kQ4CkptMaxReplayTokens, 4800, 4850, 0ULL, 1, 0, live_ph_ok) == 2);
-    CHECK(q4_select_checkpoint_slot(slots, 4, 2410, kQ4CkptMaxReplayTokens, 4800, 4850, 0ULL, 1, 0, live_ph_ok) == -1);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, 4800, 4850, 0ULL, 1, 0, live_ph_ok) == 2);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4820, 4800, 4850, 0ULL, 1, 0, live_ph_ok) == 2);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 2410, 4800, 4850, 0ULL, 1, 0, live_ph_ok) == -1);
 
     // 10. OpenCode `<think>\n` -> `<think></think>\n` boundary (`lcp = end_pos - 1` or `end_pos - 2` on Turn 2!):
     //     Public `prefill(N)` splits at `n_pre = q4_ckpt_prefill_split_pre(N) = N - 8` (`slot.pos = end_pos - 8`),
@@ -390,9 +406,9 @@ int main() {
       const int32_t lcp_minus1 = end_pos - 1;  // 2047 (`</think>` vs `\n` right after `<think>`)
       const int32_t lcp_minus2 = end_pos - 2;  // 2046 (`<think>` completely stripped)
       const int idx1 = q4_select_checkpoint_slot(
-          turn1_slots, 4, lcp_minus1, kQ4CkptMaxReplayTokens, 0, end_pos + 64, 0ULL, 1, 0, turn1_ph_ok);
+          turn1_slots, 4, lcp_minus1, 0, end_pos + 64, 0ULL, 1, 0, turn1_ph_ok);
       const int idx2 = q4_select_checkpoint_slot(
-          turn1_slots, 4, lcp_minus2, kQ4CkptMaxReplayTokens, 0, end_pos + 64, 0ULL, 1, 0, turn1_ph_ok);
+          turn1_slots, 4, lcp_minus2, 0, end_pos + 64, 0ULL, 1, 0, turn1_ph_ok);
       CHECK(idx1 == 0 && (lcp_minus1 - turn1_slots[idx1].pos) == 7);
       CHECK(idx2 == 0 && (lcp_minus2 - turn1_slots[idx2].pos) == 6);
     }
