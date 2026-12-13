@@ -1369,6 +1369,24 @@ class TurnOrchestratorBatchPollTests(unittest.TestCase):
 # 3. Token-Step Orchestrator Tests (Qwen4 & Inkling-2: Rollback, Inline Trie, DROP/END, Cancel)
 # =====================================================================================================================
 class TurnOrchestratorTokenStepTests(unittest.TestCase):
+    def test_qwen4_reservation_without_thinking(self):
+        from yasakani.qwen4_runner import Qwen4Runner
+        from yasakani.server import ServerConfig, parse_chat_request
+
+        fmt = _FakeQwen4Formatter()
+        engine = _FakeQwen4Engine(fmt, supports_draft=False)
+        runner = Qwen4Runner(engine, fmt)
+        cfg = ServerConfig(qwen4=True)
+        body = dict(messages=[{"role": "user", "content": "hello"}], max_tokens=7, thinking_budget=5)
+        for control in ({"thinking": {"type": "disabled"}}, {"reasoning_effort": "none"}):
+            for reserve in [0, 6]:
+                p = parse_chat_request(dict(body, min_answer_tokens=reserve, **control), cfg)
+                self.assertFalse(runner.prepare_checked(p)[1])
+            for reserve in [7, 8]:
+                with self.assertRaisesRegex(RequestError, "min_answer_tokens"):
+                    runner.prepare_checked(parse_chat_request(dict(body, min_answer_tokens=reserve, **control), cfg))
+            self.assertFalse(engine.prefill_calls)
+
     def test_qwen4_answer_reservation(self):
         from yasakani.server import ServerConfig, parse_chat_request
 

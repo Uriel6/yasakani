@@ -1363,14 +1363,21 @@ def _make_qwen4_adapter_and_dialect(engine: Any, formatter: Any, vision: Any):
     return _Qwen4RunnerAdapter(engine, vision=vision, default_eos_ids=dialect.eos_ids), dialect
 
 
-def answer_aware_budget(params: ChatParams, context_room: int) -> int:
+def answer_aware_budget(params: ChatParams, context_room: int, in_reasoning: bool) -> int:
     reserve = params.min_answer_tokens
     if type(reserve) is not int or reserve < 0:
         raise RequestError("min_answer_tokens must be a non-negative integer")
+    # Constrained decoding needs one extra context slot for its logits step.
+    constrained = isinstance(params.response_format, dict) and params.response_format.get("type") in ("json_object", "json_schema")
+    limit = min(context_room - int(constrained), params.max_tokens)
+    if not in_reasoning:
+        if reserve + 1 > limit:
+            raise RequestError("min_answer_tokens leaves no room for the final EOS")
+        return 0
     if params.ignore_eos or params.thinking_budget <= 0:
         raise RequestError("min_answer_tokens requires a positive thinking_budget and EOS handling")
     # The closing </think> and the final EOS each consume one generation slot.
-    available = min(context_room, params.max_tokens) - reserve - 2
+    available = limit - reserve - 2
     if available < 1:
         raise RequestError("min_answer_tokens leaves no room for thinking and closing tokens")
     return min(params.thinking_budget, available)
@@ -1621,12 +1628,11 @@ class Qwen4Runner:
     def prepare_checked(self, p: Any) -> PreparedQwen4:
         """``prepare()`` plus context-limit check raising ``ContextLengthError`` on overflow."""
         prepared = self.prepare(p)
-        prompt_ids, _ = prepared  # Strict 2-tuple unpack verified here too!
+        prompt_ids, in_reasoning = prepared
         if len(prompt_ids) >= self.engine.max_ctx - CONTEXT_MARGIN:
             raise context_length_error(len(prompt_ids), self.engine.max_ctx)
-        if prepared[1] and getattr(p, "min_answer_tokens", 0):
-            room = self.engine.max_ctx - len(prompt_ids) - int(bool(p.response_format))
-            answer_aware_budget(p, room)
+        if getattr(p, "min_answer_tokens", 0):
+            answer_aware_budget(p, self.engine.max_ctx - len(prompt_ids), in_reasoning)
         return prepared
 
     def unload_vision(self) -> None:
