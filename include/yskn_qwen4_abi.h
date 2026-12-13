@@ -147,6 +147,18 @@ YSKN_Q4_API int32_t         yskn_q4_prefill(yskn_q4_engine* e,
                                             int32_t n_ids,
                                             int32_t* out_next_tok);
 
+/* As `yskn_q4_prefill`, and also writes every token's final hidden state (the FP32 lm_head input,
+   `[n_ids, hidden_size]` row-major) into `out_hidden`, which holds `out_capacity` floats.
+   The resulting position may not exceed 16384 tokens.
+   Implemented by the Vulkan engine, which reports `prefill_hidden=1` in `yskn_q4_build_info`;
+   the CUDA engine returns `YSKN_Q4_ERR_UNSUPPORTED`. */
+YSKN_Q4_API int32_t         yskn_q4_prefill_hidden(yskn_q4_engine* e,
+                                                   const int32_t* ids,
+                                                   int32_t n_ids,
+                                                   float* out_hidden,
+                                                   int64_t out_capacity,
+                                                   int32_t* out_next_tok);
+
 /* Advance the engine by 1 token (`tok_id`), optionally launching CUDA Graph (`use_graph != 0`).
    Writes greedy argmax next token to `*out_next_tok` (if non-NULL) and updates logits buffer. */
 YSKN_Q4_API int32_t         yskn_q4_step(yskn_q4_engine* e,
