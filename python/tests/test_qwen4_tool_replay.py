@@ -10,6 +10,12 @@ import types
 import unittest
 from unittest import mock
 
+import sys
+from pathlib import Path
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "python")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 import tools.quality.qwen4_tool_replay as replay
 
 EXPECTED = {"name": "get_weather", "arguments": {"city": "Taipei", "opts": {"units": "c", "days": [1, 2]}}}
