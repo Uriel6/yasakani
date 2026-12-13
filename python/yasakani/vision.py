@@ -209,7 +209,7 @@ def split_images(messages, *, is_inkling2: bool = False):
     return (out if sources else messages), sources
 
 
-def read_image(source, *, allow_local_files=False, rgba_checkerboard: bool = False):
+def read_image(source, *, allow_local_files=False, rgba_checkerboard: bool = False, rgba_white: bool = False):
     """Read a base64 data URI. Local files require an explicit server-side opt-in: True, or the folder they must be in.
     Never fetch a remote URL.  A source that is not a usable image raises ValueError."""
     if source.startswith("data:"):
@@ -271,6 +271,12 @@ def read_image(source, *, allow_local_files=False, rgba_checkerboard: bool = Fal
                 raise ValueError("only still images are supported")
             image.load()
             transposed = ImageOps.exif_transpose(image)
+            if rgba_white and ("A" in transposed.getbands() or "transparency" in transposed.info):
+                # Qwen's processor expects transparent regions on white, not their hidden RGB.
+                rgba = transposed.convert("RGBA")
+                rgb = Image.new("RGB", rgba.size, "white")
+                rgb.paste(rgba, mask=rgba.getchannel("A"))
+                return rgb
             if rgba_checkerboard and getattr(transposed, "has_transparency_data", False):
                 rgba = np.array(transposed.convert("RGBA"), dtype=np.int32)
                 h, w, _ = rgba.shape

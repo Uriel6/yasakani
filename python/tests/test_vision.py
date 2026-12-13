@@ -305,6 +305,31 @@ class ImageFileTests(unittest.TestCase):
     def setUp(self):
         need_pillow()
 
+    def test_clef_preserves_black_ink_on_transparent_black(self):
+        from types import SimpleNamespace
+        from PIL import Image
+        from yasakani import systemone
+
+        rgba = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+        rgba.paste((0, 0, 0, 255), (0, 0, 256, 128))
+        palette = Image.new("P", rgba.size, 0)
+        palette.putpalette([0, 0, 0, 0, 0, 0])
+        palette.paste(1, (0, 0, 256, 128))
+        expected = bytes(256 * 128 * 3) + b"\xff" * (256 * 128 * 3)
+        for image, options in ((rgba, {}), (rgba.convert("LA"), {}), (palette, {"transparency": 0})):
+            with self.subTest(mode=image.mode):
+                buffer = io.BytesIO()
+                image.save(buffer, format="PNG", **options)
+                url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+                runner = SimpleNamespace(vision=mock.Mock(), head=mock.Mock(), engine=None, tok=None)
+                runner.head.score.return_value = ({"ink": [0.8, 0.2]}, 1)
+                body = {"state": "Inspect the image.", "images": [url],
+                        "questions": {"ink": {"type": "noul", "instructions": "Is there ink?"}}}
+                systemone.run_clef(runner, body, model_id="Cloudflare/clef-2")
+                pixels = runner.vision.call_args.kwargs["images"][0]
+                self.assertEqual(pixels.mode, "RGB")
+                self.assertEqual(pixels.tobytes(), expected)
+
     def test_decompression_bomb(self):
         from PIL import Image
         with mock.patch.object(Image, "MAX_IMAGE_PIXELS", 1000):         # Pillow refuses above twice its limit, inside Image.open

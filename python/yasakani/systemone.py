@@ -623,7 +623,7 @@ def run_clef(runner: Any, body: Mapping[str, Any], *, model_id: str) -> Dict[str
     if image_urls:
         from .vision import read_image
         try:
-            visual = processor(images=[read_image(url) for url in image_urls], return_tensors="pt")
+            visual = processor(images=[read_image(url, rgba_white=True) for url in image_urls], return_tensors="pt")
         except (ValueError, OSError) as ex:
             raise SystemOneAPIError(400, f"invalid Clef image: {ex}") from ex
     probabilities, count = runner.head.score(runner.engine, runner.tok, body, specs, visual)

@@ -616,7 +616,7 @@ class TestSystemOneAndClairic(unittest.TestCase):
             mixed = ["data:image/png;base64,AA==", {"mediaType": "image/jpeg", "base64": "AQ=="}]
             # The minimal CPU suite does not install Pillow or Transformers.
             # Test request normalization and delivery at the decision boundary.
-            with patch("yasakani.vision.read_image", side_effect=lambda url: url):
+            with patch("yasakani.vision.read_image", side_effect=lambda url, *, rgba_white: url):
                 code, data, _ = req("POST", "/v1/systemone", {**record, "images": mixed})
             self.assertEqual(code, 200, data)
             runner.vision.assert_called_once_with(
