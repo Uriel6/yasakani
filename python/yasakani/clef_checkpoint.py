@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Local BF16 text inference with the original Clef-2 backbone."""
+"""Local BF16 inference with the original Clef-2 language and vision weights."""
 from __future__ import annotations
 
 import json
@@ -9,7 +9,7 @@ import torch
 from accelerate import init_empty_weights
 from safetensors import safe_open
 from torch import nn
-from transformers import Qwen4MoeTextConfig, Qwen4MoeTextModel
+from transformers import Qwen2VLImageProcessorPil, Qwen4MoeConfig, Qwen4MoeModel
 
 
 class _NgramRows(nn.Module):
@@ -44,23 +44,23 @@ class ClefCheckpoint:
     max_ctx = 16384
 
     def __init__(self, path: Path, device: str):
-        config = Qwen4MoeTextConfig.from_pretrained(path, local_files_only=True)
+        backbone = Qwen4MoeConfig.from_pretrained(path, local_files_only=True)
+        config = backbone.text_config
         if (config.hidden_size, config.num_hidden_layers, config.vocab_size) != (2048, 40, 248320):
             raise ValueError("expected Clef-2 Qwen4-35B-A3B text configuration")
-        config._attn_implementation = "sdpa"
+        backbone._attn_implementation = "sdpa"
         with init_empty_weights():
-            model = Qwen4MoeTextModel(config)
+            model = Qwen4MoeModel(backbone)
         for layer in config.ple_layer_ids:
-            ple = model.layers[layer - 1].ple.ple_embedding
+            ple = model.language_model.layers[layer - 1].ple.ple_embedding
             ple.ngram_embedding = _NgramRows(ple.ngram_embedding, config.split_ngram_parts)
 
-        # Assign file-backed tensors directly. Vision and MTP are not used by
-        # text-only prefill. Strict loading catches missing or mis-shaped rows.
+        # Assign both towers directly from the original shards. Skip the
+        # generation-only MTP weights; the output matrix stays on CPU.
         index = json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))
-        prefix = "model.language_model."
         shards = {}
         for key, filename in index["weight_map"].items():
-            if key.startswith(prefix) or key == "lm_head.weight":
+            if key.startswith(("model.language_model.", "model.visual.")) or key == "lm_head.weight":
                 if Path(filename).name != filename or not filename.endswith(".safetensors"):
                     raise ValueError(f"invalid checkpoint shard: {filename}")
                 shards.setdefault(filename, []).append(key)
@@ -68,12 +68,15 @@ class ClefCheckpoint:
         for filename, keys in shards.items():
             with safe_open(path / filename, framework="pt", device="cpu") as shard:
                 for key in keys:
-                    weights[key.removeprefix(prefix)] = shard.get_tensor(key)
+                    weights[key.removeprefix("model.")] = shard.get_tensor(key)
         self.output = weights.pop("lm_head.weight")
         if tuple(self.output.shape) != (config.vocab_size, config.hidden_size):
             raise ValueError("invalid Clef-2 output matrix")
         model.load_state_dict(weights, strict=True, assign=True)
         self.model = model.eval().requires_grad_(False)
+        self.processor = Qwen2VLImageProcessorPil.from_pretrained(
+            path, local_files_only=True, size={"shortest_edge": 65536, "longest_edge": 4194304}
+        )
         self.device = device
         if device == "cuda":
             # Keep the large sparse lookup tables and the output rows on CPU.
@@ -85,8 +88,13 @@ class ClefCheckpoint:
                         setattr(module, key, buffer.to(device))
 
     @torch.inference_mode()
-    def clef_features(self, ids, option_ids):
+    def clef_features(self, ids, option_ids, visual=None):
         tokens = torch.tensor([ids], device=self.device)
+        media = {}
+        if visual is not None:
+            media = dict(pixel_values=visual.pixel_values.to(self.device),
+                         image_grid_thw=visual.image_grid_thw.to(self.device),
+                         mm_token_type_ids=(tokens == self.model.config.image_token_id).int())
         result = self.model(input_ids=tokens, attention_mask=torch.ones_like(tokens),
-                            use_cache=False, return_dict=True)
+                            use_cache=False, return_dict=True, **media)
         return result.last_hidden_state[0].float().cpu().numpy(), self.output[option_ids].float().numpy()

@@ -13,6 +13,7 @@ from safetensors.torch import load_file
 from torch import nn
 from torch.nn import functional as F
 
+from .qwen4_tokenizer import IMAGE_PAD_ID, VISION_END_ID, VISION_START_ID
 from .systemone import SystemOneAPIError
 
 
@@ -22,7 +23,7 @@ def _render(value):
     )
 
 
-def _encode(tok, body, specs, limit):
+def _encode(tok, body, specs, limit, image_tokens=()):
     ids = []
     questions, options, labels = [], [], []
 
@@ -38,6 +39,8 @@ def _encode(tok, body, specs, limit):
            "Each answer must be exactly one of that field's allowed options.<|im_end|>\n"
            "<|im_start|>user\nSTATE:\n")
     append(_render(body["state"]))
+    for count in image_tokens:
+        ids.extend([VISION_START_ID, *([IMAGE_PAD_ID] * count), VISION_END_ID])
     append("\n\nSCHEMA FIELDS:\n")
     for index, (qid, spec) in enumerate(specs, 1):
         append(f"\nFIELD {index}\nID: {qid}\nTYPE: {spec.kind}\nINSTRUCTION: ")
@@ -149,9 +152,15 @@ class ClefHead(nn.Module):
         return logits
 
     @torch.inference_mode()
-    def score(self, engine, tok, body, specs):
-        ids, questions, options, labels = _encode(tok, body, specs, min(engine.max_ctx, 16384))
-        hidden, lexical = engine.clef_features(ids, [token for span in options for token in ids[span]])
+    def score(self, engine, tok, body, specs, visual=None):
+        image_tokens = []
+        if visual is not None:
+            merge_area = engine.processor.merge_size ** 2
+            image_tokens = (visual.image_grid_thw.prod(-1) // merge_area).tolist()
+        ids, questions, options, labels = _encode(tok, body, specs, min(engine.max_ctx, 16384), image_tokens)
+        if ids.count(IMAGE_PAD_ID) != sum(image_tokens):
+            raise SystemOneAPIError(400, "image placeholders must come from the images array")
+        hidden, lexical = engine.clef_features(ids, [token for span in options for token in ids[span]], visual)
         types = torch.tensor([("noul", "choice", "score").index(spec.kind) for _, spec in specs])
         logits = self(torch.from_numpy(hidden), torch.from_numpy(lexical), questions, options,
                       [len(group) for group in labels], types)

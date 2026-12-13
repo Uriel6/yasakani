@@ -615,10 +615,18 @@ def _longest_common_prefix(seqs: Sequence[Sequence[int]]) -> int:
 # ---- Main System One executor ---------------------------------------------------------------------------------------
 def run_clef(runner: Any, body: Mapping[str, Any], *, model_id: str) -> Dict[str, Any]:
     """Score one record on the standalone Clef-2 server."""
-    _, specs, debias, _ = validate_systemone(body, model_id=model_id, vision_enabled=False)
+    processor = getattr(runner, "vision", None)
+    _, specs, debias, image_urls = validate_systemone(body, model_id=model_id, vision_enabled=processor is not None)
     if body.get("videos") or debias != "none":
-        raise SystemOneAPIError(400, "Clef supports text/JSON records with debias=none only")
-    probabilities, count = runner.head.score(runner.engine, runner.tok, body, specs)
+        raise SystemOneAPIError(400, "Clef supports still images, text and JSON with debias=none only")
+    visual = None
+    if image_urls:
+        from .vision import read_image
+        try:
+            visual = processor(images=[read_image(url) for url in image_urls], return_tensors="pt")
+        except (ValueError, OSError) as ex:
+            raise SystemOneAPIError(400, f"invalid Clef image: {ex}") from ex
+    probabilities, count = runner.head.score(runner.engine, runner.tok, body, specs, visual)
     return {
         "model": model_id,
         "answers": {qid: systemone_answer(spec, probabilities[qid]) for qid, spec in specs},

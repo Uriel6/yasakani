@@ -1667,7 +1667,7 @@ def cmd_serve_clef(args) -> int:
             engine = ClefCheckpoint(path, args.device)
         except (OSError, ValueError, KeyError, RuntimeError, SafetensorError) as ex:
             raise YasakaniError(f"cannot load Clef-2 checkpoint: {ex}") from ex
-        runner = SimpleNamespace(engine=engine, tok=tokenizer, head=head)
+        runner = SimpleNamespace(engine=engine, tok=tokenizer, head=head, vision=engine.processor)
         return None, runner, None, [f"ready: Clef-2 BF16 decisions at {base}/v1/systemone"]
 
     return cli_common.run_serve(args, cfg, setup, hooks=cli_common.hooks_from_cli_module(sys.modules[__name__]))
@@ -1689,9 +1689,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_model_dir_args(sp)
     sp.set_defaults(func=cmd_verify)
 
-    sp = sub.add_parser("serve-clef", help="serve text decisions from a full local Cloudflare/clef-2 checkpoint")
+    sp = sub.add_parser("serve-clef", help="serve text and image decisions from a full local Cloudflare/clef-2 checkpoint")
     sp.add_argument("--checkpoint", required=True, metavar="DIR", help="original BF16 checkpoint and joint head")
-    sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="text backbone device (default: cpu)")
+    sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="backbone device (default: cpu)")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT)
     sp.add_argument("--api-key", default=os.environ.get("YASAKANI_API_KEY"))

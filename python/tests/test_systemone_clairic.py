@@ -12,7 +12,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -609,6 +609,25 @@ class TestSystemOneAndClairic(unittest.TestCase):
                 code, _, _ = req("POST", "/v1/systemone", {**record, **override})
                 self.assertEqual(code, status)
             runner.head.score.assert_called_once()
+            runner.vision = Mock()
+            code, models, _ = req("GET", "/v1/models")
+            self.assertEqual(code, 200)
+            self.assertTrue(models["data"][0]["vision"])
+            mixed = ["data:image/png;base64,AA==", {"mediaType": "image/jpeg", "base64": "AQ=="}]
+            # The minimal CPU suite does not install Pillow or Transformers.
+            # Test request normalization and delivery at the decision boundary.
+            with patch("yasakani.vision.read_image", side_effect=lambda url: url):
+                code, data, _ = req("POST", "/v1/systemone", {**record, "images": mixed})
+            self.assertEqual(code, 200, data)
+            runner.vision.assert_called_once_with(
+                images=[mixed[0], "data:image/jpeg;base64,AQ=="], return_tensors="pt"
+            )
+            self.assertIs(runner.head.score.call_args.args[-1], runner.vision.return_value)
+            with patch("yasakani.vision.read_image", side_effect=ValueError("undecodable image")):
+                code, data, _ = req("POST", "/v1/systemone", {**record, "images": mixed})
+            self.assertEqual(code, 400)
+            self.assertNotIn("answers", data)
+            self.assertEqual(runner.head.score.call_count, 2)
             for endpoint in ("chat/completions", "messages", "responses", "clairic", "extract"):
                 code, _, _ = req("POST", f"/v1/{endpoint}", record)
                 self.assertEqual(code, 404, endpoint)

@@ -1,8 +1,8 @@
-# Clef-2 text decisions
+# Clef-2 text and image decisions
 
 ## Original Cloudflare checkpoint
 
-Use `serve-clef` for the original BF16 text backbone and its matching joint
+Use `serve-clef` for the original BF16 text and vision backbone and its matching joint
 head. This is a decision-only Transformers backend. It needs no `.yskn`
 conversion, Swift weights or native library. It loads local safetensors,
 not Python code from the checkpoint.
@@ -15,11 +15,11 @@ yasakani serve-clef --checkpoint clef-2 --port 8765
 
 Allow about 107 GiB of disk space for the release. CPU mode maps the shards
 and gathers n-gram rows on demand. On a machine with limited RAM, paging
-through the experts can make requests slow. `--device cuda` places the text
+through the experts can make requests slow. `--device cuda` places the text and vision
 layers on the GPU while keeping n-gram and output lookups on CPU.
 The head computes in FP32. The model ID is `Cloudflare/clef-2`.
 Use `POST /v1/systemone` with the example below. Generation and extraction
-routes return 404 in this mode. Neither vision nor MTP is needed for text.
+routes return 404 in this mode. Text requests skip the vision pass.
 
 ## Request
 
@@ -41,7 +41,28 @@ the options. The head runs in FP32 on CPU. Its on-disk weights are 208 MiB;
 allow additional RAM for FP32 weights and activations. It generates no tokens.
 Responses use YASAKANI's existing `noul`, `choice` and `score` conventions,
 including concentration for confidence. Use text or JSON with `debias: "none"`
-(the default). The server rejects media and records over 16,384 tokens.
+(the default). Add up to four still images in `images`, in the order you want
+the model to see them. Each entry is a `data:image/png;base64,...` URL or
+an object with `mediaType` and `base64`. The server reads no remote URLs or
+local paths. Images follow the state and precede the questions. The 16,384
+token limit includes all image grids, the state and the question schema.
+Video and oversized requests are rejected.
+
+For example, with `receipt.png` in the current folder:
+
+```python
+import base64
+import json
+from pathlib import Path
+
+print(json.dumps({
+    "state": "Review this receipt.",
+    "images": [{"mediaType": "image/png", "base64": base64.b64encode(Path("receipt.png").read_bytes()).decode()}],
+    "questions": {"legible": {"type": "noul", "instructions": "Is the total legible?"}},
+}))
+```
+
+Pipe the output to `curl -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8765/v1/systemone`.
 
 The encoder and head adapt [Cloudflare's Apache-2.0 reference](https://huggingface.co/Cloudflare/clef-2/blob/main/joint_schema_model.py).
 
