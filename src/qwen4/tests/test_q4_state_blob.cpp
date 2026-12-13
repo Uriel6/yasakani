@@ -377,6 +377,12 @@ int main() {
     CHECK(select_long(106000, 100001, 107000) == -1);
     CHECK(select_long(106000, 0, 105999) == -1);
     CHECK(select_long(106950, 0, 107000) == 3);
+
+    // A 148,000-token replay is allowed only if the history starts at or before the checkpoint.
+    const auto far_slot = make_slot(2000, 0xABCDULL);
+    auto far_ph_ok = [](int32_t pos, uint64_t ph) { return pos == 2000 && ph == 0xABCDULL; };
+    CHECK(q4_select_checkpoint_slot(&far_slot, 1, 150000, 2000, 150000, 0ULL, 1, 0, far_ph_ok) == 0);
+    CHECK(q4_select_checkpoint_slot(&far_slot, 1, 150000, 2001, 150000, 0ULL, 1, 0, far_ph_ok) == -1);
     // 7. Changing steer_hash or loop_omega_bits invalidates slots cleanly
     CHECK(q4_select_checkpoint_slot(slots, 4, 4800, 0, 5100, 0x99ULL, 1, 0, live_ph_ok) == -1);
     CHECK(q4_select_checkpoint_slot(slots, 4, 4800, 0, 5100, 0ULL, 1, 123, live_ph_ok) == -1);
@@ -390,7 +396,7 @@ int main() {
 
     // 10. OpenCode `<think>\n` -> `<think></think>\n` boundary (`lcp = end_pos - 1` or `end_pos - 2` on Turn 2!):
     //     Public `prefill(N)` splits at `n_pre = q4_ckpt_prefill_split_pre(N) = N - 8` (`slot.pos = end_pos - 8`),
-    //     so `lcp = end_pos - 1` hits `slot.pos = end_pos - 8` with `replay = 7 <= 4096` even on Turn 2!
+    //     so `lcp = end_pos - 1` hits `slot.pos = end_pos - 8` with just 7 replay tokens even on Turn 2!
     {
       const int32_t end_pos = 2048;
       const int32_t n_pre = q4_ckpt_prefill_split_pre(end_pos);

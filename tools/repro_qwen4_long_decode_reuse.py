@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 
@@ -12,10 +13,12 @@ def main():
     parser.add_argument("--base-url", required=True, help="OpenAI API root, including /v1")
     parser.add_argument("--key-env", help="Name of the environment variable holding the API key")
     parser.add_argument("--diverge-chars", type=int, default=1200,
-                        help="characters dropped from the end of the re-sent reply, so turn 2 diverges from the "
-                             "generated tokens a few hundred tokens before their end, behind the rolling checkpoint, "
-                             "as an agent client's re-rendered tool call does (default: 1200; 0 = exact re-send)")
+                        help="non-negative number of characters dropped from the end of the re-sent reply, so "
+                             "turn 2 diverges behind the rolling checkpoint, as an agent client's re-rendered "
+                             "tool call does (default: 1200; 0 = exact re-send)")
     args = parser.parse_args()
+    if args.diverge_chars < 0:
+        parser.error("--diverge-chars must be non-negative")
     headers = {"Content-Type": "application/json"}
     if args.key_env:
         key = os.environ.get(args.key_env)
@@ -48,7 +51,9 @@ def main():
             f"{label} audit: reason through this ledger row by row. For every row, examine "
             f"each field, check the ordering and explain how it compares to the previous row.\n{rows}"
         )}]
+        start = time.perf_counter()
         first = complete(messages, limit, force_length=True)
+        first_seconds = time.perf_counter() - start
         reply = first["choices"][0]["message"]
         messages.extend([
             {"role": "assistant", "reasoning_content": reply.get("reasoning_content") or "",
@@ -58,10 +63,13 @@ def main():
         generated = first["usage"]["completion_tokens"]
         print(f"{label} turn 1: prompt_tokens={first['usage']['prompt_tokens']} "
               f"completion_tokens={generated} reasoning_chars={len(reply.get('reasoning_content') or '')} "
-              f"content_chars={len(reply.get('content') or '')}", flush=True)
+              f"content_chars={len(reply.get('content') or '')} wall_seconds={first_seconds:.3f}", flush=True)
+        start = time.perf_counter()
         usage = complete(messages, 64)["usage"]
+        second_seconds = time.perf_counter() - start
+        cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", "unknown")
         print(f"{label} turn 2: prompt_tokens={usage['prompt_tokens']} "
-              f"cached_tokens={usage['prompt_tokens_details']['cached_tokens']}", flush=True)
+              f"cached_tokens={cached_tokens} wall_seconds={second_seconds:.3f}", flush=True)
         if label == "long" and generated < 7000:
             print("Long trial inconclusive: turn 1 produced fewer than 7000 tokens.", flush=True)
 
