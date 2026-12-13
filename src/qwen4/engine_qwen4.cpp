@@ -2645,6 +2645,24 @@ void EngineQwen4::run_decoder_layer(
         k_bf16, v_bf16, rotg4,
         idx_kp_fp8, idx_kp_sc, idx_tail_k, idx_tail_pos0, idx_tail_len,
         st_, idx_k_s, idx_m_s, d_mrope_pos3, rope_delta_, qsa_prep_idx_split);
+    if (pointer_capture_ && !extra_slot) {
+      // Keys persist at absolute cache positions. Query scratch is local to this
+      // chunk, so even a four-token tap split over two chunks is read exactly once.
+      const auto& cap = *pointer_capture_;
+      const int off = pos_ - cap.start_pos;
+      const int width = cap.spans[1] - cap.spans[0];
+      const int taps = 4 * cap.fields;
+      for (int field = 0; field < cap.fields; ++field) {
+        const int query = cap.spans[2 * field + 2];
+        const int begin = std::max(query, off);
+        const int end = std::min(query + 4, off + T);
+        if (begin >= end) continue;
+        const int row = qsa_idx * 16 * taps + field * 4 + begin - query;
+        launch_q4_qsa_pointer(d_qsa_q_ + (begin - off) * 4096, k_bf16, rotg4, max_ctx_,
+                              cap.start_pos + cap.spans[0], width, end - begin, taps,
+                              cap.scores + row * width, st_);
+      }
+    }
     if (pf_prof) g_pf_prof.mark_b(st_);
     if (sparse_now) {
       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_IDX, st_);
@@ -3483,7 +3501,47 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
   }
 }
 
-int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk) {
+void EngineQwen4::prefill_pointer(const int32_t* ids, int n_tokens, const int32_t* spans, int n_spans,
+                                  float* out, int out_floats) {
+  if (spans[0] < 0 || spans[1] <= spans[0] || spans[1] > n_tokens)
+    throw std::invalid_argument("Invalid Clef source span");
+  const int fields = n_spans - 1;
+  const int width = spans[1] - spans[0];
+  if (width * fields > 32768)
+    throw std::invalid_argument("Clef source tokens times fields exceeds 32768");
+  for (int i = 1; i < n_spans; ++i) {
+    const int begin = spans[2 * i], end = spans[2 * i + 1];
+    if (begin < spans[2 * i - 1] || end > n_tokens || end <= begin || end - begin != 4)
+      throw std::invalid_argument("Expected ordered four-token Clef queries after the source");
+  }
+  const int count = 160 * fields * 4 * width;
+  if (out_floats < count) throw std::invalid_argument("Clef pointer output buffer too small");
+  if (L_ != 40 || n_qsa_base_ != 10)
+    throw std::invalid_argument("Clef requires ten full-attention layers in a 40-layer model");
+  for (int lid = 3; lid < L_; lid += 4) {
+    if (!layers_[lid].is_qsa) throw std::invalid_argument("Clef requires full attention at layers 3,7,...,39");
+  }
+
+  PointerCapture cap{spans, fields, pos_, nullptr};
+  const size_t bytes = size_t(count) * sizeof(float);
+  ck(cudaMalloc(&cap.scores, bytes), "Clef pointer allocation");
+  struct Release {
+    const PointerCapture*& active;
+    ~Release() {
+      cudaFree(active->scores);
+      active = nullptr;
+    }
+  };
+  pointer_capture_ = &cap;
+  Release release{pointer_capture_};
+  prefill(std::vector<int32_t>(ids, ids + n_tokens));
+  ck(cudaMemcpy(out, cap.scores, bytes, cudaMemcpyDeviceToHost), "Clef pointer readback");
+  if (!std::all_of(out, out + count, [](float v) { return std::isfinite(v); }))
+    throw std::runtime_error("Nonfinite Clef pointer scores");
+}
+
+int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk,
+                             float* out_hidden) {
   const int N = static_cast<int>(ids.size());
   if (pos_ + N > max_ctx_) {
     throw std::runtime_error("EngineQwen4::prefill exceeds max_ctx");
@@ -3492,11 +3550,11 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
     // Capture pre-turn boundary before appending Turn K tokens without altering chunk boundaries.
     capture_prompt_boundary_checkpoint();
   }
-  return prefill_internal(ids.data(), N, out_chk, /*capture_prompt_ckpt=*/(rope_delta_ == 0));
+  return prefill_internal(ids.data(), N, out_chk, /*capture_prompt_ckpt=*/(rope_delta_ == 0), out_hidden);
 }
 
 int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk,
-                                      bool capture_prompt_ckpt) {
+                                      bool capture_prompt_ckpt, float* out_hidden) {
   if (N < 0 || (N > 0 && !ids)) {
     throw std::invalid_argument("EngineQwen4::prefill invalid ids");
   }
@@ -3592,6 +3650,21 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     if (ple_is_mmap_) stage_ple_mmap_async(ids + off, T);
     forward_tokens(T, is_last, is_last ? out_chk : nullptr);
     ck(cudaGetLastError(), "prefill forward_tokens");
+    if (out_hidden) {
+      // The normal last-token logits path already collapsed the last row into
+      // d_x_. Save it before reusing that scratch for the other final HC rows.
+      const int rows = is_last ? T - 1 : T;
+      if (is_last) {
+        ck(cudaMemcpyAsync(out_hidden + size_t(off + rows) * H_, d_x_, H_ * sizeof(float),
+                           cudaMemcpyDeviceToHost, st_), "Clef final hidden row");
+      }
+      if (rows > 0) {
+        run_hc_pre(final_hc_down_, nullptr, final_hc_up_, d_Hn_, d_Hn_h_, d_Hn_qx_, d_Hn_xsc_,
+                   d_x_, d_x_h_, nullptr, rows, /*use_pdl=*/false);
+        ck(cudaMemcpyAsync(out_hidden + size_t(off) * H_, d_x_, size_t(rows) * H_ * sizeof(float),
+                           cudaMemcpyDeviceToHost, st_), "Clef hidden rows");
+      }
+    }
     if (dflash_) {
       if (pos_ + T <= dfl_keep_start) {
         // Circular DFlash2 KV ring (kWin=2048): later chunks in this prefill completely overwrite these slots!
