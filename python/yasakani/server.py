@@ -401,8 +401,13 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False, *,
     if tb is None:
         tb = kw_tb
     thinking_budget = cfg.default_thinking_budget if tb is None else _num({"thinking_budget": tb}, "thinking_budget", 0, 0, None, int)
+    reserve = body.get("min_answer_tokens", 0)
+    if type(reserve) is not int or reserve < 0:
+        raise RequestError("min_answer_tokens must be a non-negative integer")
+    if reserve and not getattr(cfg, "supports_answer_reservation", False):
+        raise RequestError("min_answer_tokens is only supported for Qwen4")
     return ChatParams(
-        messages=messages, max_tokens=limits.max_tokens,
+        messages=messages, max_tokens=limits.max_tokens, min_answer_tokens=reserve,
         temperature=limits.temperature,
         top_p=limits.top_p,
         top_k=limits.top_k,

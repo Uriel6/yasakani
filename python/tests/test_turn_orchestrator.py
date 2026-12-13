@@ -1369,6 +1369,31 @@ class TurnOrchestratorBatchPollTests(unittest.TestCase):
 # 3. Token-Step Orchestrator Tests (Qwen4 & Inkling-2: Rollback, Inline Trie, DROP/END, Cancel)
 # =====================================================================================================================
 class TurnOrchestratorTokenStepTests(unittest.TestCase):
+    def test_qwen4_answer_reservation(self):
+        from yasakani.server import ServerConfig, parse_chat_request
+
+        cfg = ServerConfig(qwen4=True)
+        body = dict(messages=[{"role": "user", "content": "hi"}], temperature=0,
+                    max_tokens=128, thinking_budget=120, min_answer_tokens=64)
+        for invalid in [-1, 1.5, True, "64"]:
+            with self.assertRaisesRegex(RequestError, "min_answer_tokens"):
+                parse_chat_request(dict(body, min_answer_tokens=invalid), cfg)
+        fmt = _FakeQwen4Formatter()
+        a = fmt.tok.str_to_id["a"]
+        for context, cap, reserve, expected in [(4096, 128, 0, 120), (4096, 128, 64, 62),
+                                                 (128, 256, 64, 59), (4096, 256, 64, 120)]:
+            p = parse_chat_request(dict(body, max_tokens=cap, min_answer_tokens=reserve), cfg)
+            eng = _FakeQwen4Engine(fmt, script=[a] * 256, supports_draft=False, max_ctx=context)
+            runner = TurnOrchestrator(Qwen4EngineAdapter(eng), Qwen4Dialect(fmt),
+                                      min_output_room=0, min_tool_output_room=0)
+            usage = runner.run(p, lambda *_: None)
+            self.assertEqual(usage.reasoning_tokens, expected)
+            self.assertEqual(p.thinking_budget, 120)
+            self.assertEqual(usage.completion_tokens, min(cap, context - usage.prompt_tokens))
+        for invalid in [dict(min_answer_tokens=126), dict(ignore_eos=True), dict(thinking_budget=0)]:
+            with self.assertRaisesRegex(RequestError, "min_answer_tokens"):
+                runner.run(parse_chat_request(dict(body, **invalid), cfg), lambda *_: None)
+
     def test_qwen4_rollback_exact_truncate_and_single_tool_stop(self) -> None:
         fmt = _FakeQwen4Formatter()
         dialect = Qwen4Dialect(fmt)

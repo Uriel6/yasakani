@@ -493,6 +493,12 @@ not fit into the context is answered with 400 and the error code `context_length
 `thinking_budget` (a number of tokens after which the thinking is closed and the answer starts; 0 = no limit) and
 `"thinking": {"type": "enabled"}` / `{"type": "disabled"}`. Tool calling is new and has been tested far less than plain chat.
 
+Qwen4 Chat Completions accepts `min_answer_tokens` (non-negative integer, default 0). With
+thinking enabled, a positive value reserves space for answer tokens, `</think>` and EOS within
+both the completion limit and remaining context. It can shorten an existing positive `thinking_budget`;
+it does not force an answer length. Requests without room for one thinking token, without a positive
+budget or with `ignore_eos` are rejected. With thinking disabled the reservation has no effect.
+
 Since 0.1.4 `tool_choice` `"required"` and a named function (`{"type": "function", "function": {"name": "get_weather"}}`) are accepted
 too (contributed in [#8](https://github.com/yasakani-dev/yasakani/pull/8)), but not enforced: the engine has no constrained decoding, so the request runs as `"auto"` and the
 model is left to make the call. An answer without a call comes back as text with `finish_reason` `stop`. With a named function only that
