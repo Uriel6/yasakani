@@ -186,6 +186,27 @@ YSKN_Q4_API int32_t yskn_q4_prefill_hidden(yskn_q4_engine* e,
   }
 }
 
+YSKN_Q4_API int32_t yskn_qwen4_prefill_pointer(yskn_q4_engine* e,
+                                               const int32_t* ids,
+                                               int32_t n_tokens,
+                                               const int32_t* spans,
+                                               int32_t n_spans,
+                                               float* out,
+                                               int32_t out_floats) {
+  clear_err();
+  if (!e || !e->eng || !ids || n_tokens <= 0 || n_tokens > 16384 ||
+      !spans || n_spans < 2 || n_spans > 33 || !out) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid prefill_pointer arguments");
+  }
+  try {
+    e->eng->clear_cancel();
+    e->eng->prefill_pointer(ids, n_tokens, spans, n_spans, out, out_floats);
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
 YSKN_Q4_API int32_t yskn_q4_step(yskn_q4_engine* e,
                                  int32_t tok_id,
                                  int32_t use_graph,
