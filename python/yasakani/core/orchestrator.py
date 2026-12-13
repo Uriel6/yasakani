@@ -1868,6 +1868,17 @@ class TurnOrchestrator:
                         if fallback_succeeded:
                             usage.finish = "tool_calls"
                             committed_gen_ids = locals().get("fb_committed_ids")
+                            if usage.reasoning_tokens == 0:
+                                rt = getattr(stream, "reasoning_tokens", None)
+                                if not isinstance(rt, int):
+                                    rt = _stream_reasoning_tokens(stream, fb_prior_gen)
+                                elif rt > 0 and stream.in_reasoning and stream.think_end_at == fb_prior_gen - 1:
+                                    # A reopened reasoning block after the retained close is discarded.
+                                    tail = pipeline.generated_ids[fb_prior_gen:]
+                                    reopens = np.flatnonzero(tail == self.dialect.think_start_id)
+                                    if reopens.size:
+                                        rt -= int(np.count_nonzero(~np.isin(tail[reopens[0] + 1 :], eos_ids)))
+                                usage.reasoning_tokens = max(0, min(rt, fb_prior_gen))
                         elif constrained_mode_ran:
                             usage.completion_tokens = prior_gen_tokens + constrained_gen_len
                             usage.finish = "stop" if (finish == "stop" or stop_filter.hit) else "length"

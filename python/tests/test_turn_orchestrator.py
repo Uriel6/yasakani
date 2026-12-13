@@ -1283,6 +1283,50 @@ class TurnOrchestratorBatchPollTests(unittest.TestCase):
         self.assertEqual(usage_z.finish, "stop")
         self.assertEqual(eng_z.end_logits_calls, 1)
 
+    def test_required_tool_fallback_counts_only_retained_batch_reasoning(self) -> None:
+        tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {
+            "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"],
+        }}}]
+        for is_gemma4, text, kept, reasoning, count in (
+            (False, "<|endoftext|></think>hello", "<|endoftext|></think>", "", 0),
+            (False, "<|endoftext|>a</think>hello", "<|endoftext|>a</think>", "a", 1),
+            (True, "<|channel>ab<channel|>hello<|channel>ccc<turn|>", "<|channel>ab<channel|>", "abccc", 2),
+        ):
+            with self.subTest(text=text):
+                fmt = _FakeTextFormatter(is_gemma4=is_gemma4)
+                dialect = (Gemma4Dialect if is_gemma4 else Qwen38Dialect)(fmt, eos_ids=fmt.eos_ids)
+                target = (
+                    '<|tool_call>call:get_weather{city:<|"|>Tokyo<|"|>}<tool_call|>' if is_gemma4 else
+                    '<tool_call>\n{"name":"get_weather","arguments":{"city":"Tokyo"}}\n</tool_call>'
+                )
+                ids = fmt.tok.encode_ids
+                eng = _FakeBatchEngine(
+                    fmt, stages=[(ids(text), "stop")], logits_script=ids(target) + [fmt.im_end], poll_chunk=1,
+                )
+                orch = TurnOrchestrator(
+                    LibYsknEngineAdapter(eng), dialect, full_vocab_sampling=True,
+                    min_output_room=0, min_tool_output_room=0,
+                )
+                ev: List[Tuple[str, Any]] = []
+                usage = orch.run(
+                    ChatParams(
+                        messages=[{"role": "user", "content": "weather"}], max_tokens=128, temperature=0.0,
+                        tools=tools, tool_choice="required", ignore_eos=not is_gemma4,
+                        template_kwargs={"enable_thinking": True},
+                    ),
+                    lambda k, v: ev.append((k, v)),
+                )
+                self.assertIn(TurnState.S7_TOOL_FALLBACK, orch.last_trace)
+                self.assertEqual(usage.finish, "tool_calls")
+                self.assertEqual(usage.tool_calls, 1)
+                self.assertEqual(eng.end_logits_calls, 1)
+                self.assertEqual(ev, [("reasoning", ch) for ch in reasoning] + [
+                    ("tool_call", {"name": "get_weather", "arguments": {"city": "Tokyo"}}),
+                ])
+                self.assertEqual(eng.prefill_logits_calls[-1][usage.prompt_tokens:].tolist(), ids(kept))
+                self.assertEqual(usage.completion_tokens, len(ids(kept)) + len(ids(target)) + 1)
+                self.assertEqual(usage.reasoning_tokens, count)
+
     def test_finally_visual_unload_and_end_logits_on_exception(self) -> None:
         fmt = _FakeTextFormatter(is_gemma4=False)
         dialect = Qwen38Dialect(fmt, eos_ids=fmt.eos_ids)
@@ -1460,36 +1504,48 @@ class TurnOrchestratorTokenStepTests(unittest.TestCase):
             }
         ]
         xml_inner = fmt.tok.tokenize_segment("\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n")
-        eng = _FakeQwen4Engine(
-            fmt,
-            script=[fmt.tok.str_to_id["hello"], fmt.im_end],
-            logits_script=xml_inner + [fmt.tool_call_close],
-            supports_draft=False,
-        )
-        orch = TurnOrchestrator(
-            Qwen4EngineAdapter(eng),
-            dialect,
-            full_vocab_sampling=True,
-            min_output_room=0,
-            min_tool_output_room=0,
-        )
-        ev: List[Tuple[str, Any]] = []
-        usage = orch.run(
-            ChatParams(
-                messages=[{"role": "user", "content": "w"}],
-                max_tokens=128,
-                temperature=0.0,
-                tools=tools,
-                tool_choice="required",
-                template_kwargs={"enable_thinking": False},
-            ),
-            lambda k, v: ev.append((k, v)),
-        )
-        self.assertIn(TurnState.S7_TOOL_FALLBACK, orch.last_trace)
-        self.assertEqual(ev, [("tool_call", {"name": "get_weather", "arguments": {"city": "Tokyo"}})])
-        self.assertEqual(usage.tool_calls, 1)
-        self.assertEqual(usage.finish, "tool_calls")
-        self.assertEqual(eng.end_logits_calls, 1)
+        tok_a = fmt.tok.str_to_id["a"]
+        for thinking, budget, empty in ((False, 0, False), (True, 0, False), (True, 8, False), (True, 0, True)):
+            with self.subTest(thinking=thinking, budget=budget, empty=empty):
+                if empty:
+                    script = [fmt.im_end]
+                elif thinking:
+                    script = [tok_a] * 8 + [fmt.think_end if not budget else tok_a, tok_a, fmt.im_end]
+                else:
+                    script = [fmt.tok.str_to_id["hello"], fmt.im_end]
+                eng = _FakeQwen4Engine(
+                    fmt, script=script, logits_script=xml_inner + [fmt.tool_call_close], supports_draft=False,
+                )
+                orch = TurnOrchestrator(
+                    Qwen4EngineAdapter(eng),
+                    dialect,
+                    full_vocab_sampling=True,
+                    min_output_room=0,
+                    min_tool_output_room=0,
+                )
+                ev: List[Tuple[str, Any]] = []
+                usage = orch.run(
+                    ChatParams(
+                        messages=[{"role": "user", "content": "w"}],
+                        max_tokens=64 if thinking else 128,
+                        temperature=0.0,
+                        tools=tools,
+                        tool_choice="required",
+                        thinking_budget=budget,
+                        template_kwargs={"enable_thinking": thinking},
+                    ),
+                    lambda k, v: ev.append((k, v)),
+                )
+                self.assertIn(TurnState.S7_TOOL_FALLBACK, orch.last_trace)
+                expected_reasoning = 8 if thinking and not empty else 0
+                expected_call = ("tool_call", {"name": "get_weather", "arguments": {"city": "Tokyo"}})
+                self.assertEqual(ev, [("reasoning", "a")] * expected_reasoning + [expected_call])
+                self.assertEqual(usage.tool_calls, 1)
+                self.assertEqual(usage.finish, "tool_calls")
+                self.assertEqual(eng.end_logits_calls, 1)
+                # Count the retained thinking close (if any) and the XML call including its delimiters.
+                self.assertEqual(usage.completion_tokens, expected_reasoning + int(thinking) + len(xml_inner) + 2)
+                self.assertEqual(usage.reasoning_tokens, expected_reasoning)
 
     def test_ink2_inline_trie_forced_stop_and_drop_paths(self) -> None:
         fmt = _FakeInk2Formatter()
