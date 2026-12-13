@@ -1655,12 +1655,13 @@ def cmd_serve_clef(args) -> int:
         raise YasakaniError("serve-clef needs both --weights and --ple for the native engine")
     if native and not 1 <= args.max_ctx <= 16384:
         raise YasakaniError("--max-ctx must be in [1, 16384] for Clef")
+    extra = "clef" if native else "clef-full"
     try:
         from safetensors import SafetensorError
         from .clef import ClefHead
         from .qwen4_tokenizer import Qwen4Tokenizer
     except ImportError as ex:
-        raise YasakaniError(f"serve-clef requires yasakani[clef-full]: {ex}") from ex
+        raise YasakaniError(f"serve-clef requires yasakani[{extra}]: {ex}") from ex
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, model_id="Cloudflare/clef-2")
     cfg.decisions_only = True
     pointer = None
@@ -1681,10 +1682,10 @@ def cmd_serve_clef(args) -> int:
                 engine = ClefCheckpoint(path, args.device)
                 runner = SimpleNamespace(engine=engine, tok=tokenizer, head=head, pointer=pointer, vision=engine.processor)
                 return None, runner, None, [f"ready: Clef-2 BF16 decisions at {base}/v1/systemone"]
-            from .clef_vk import ClefVkFeatures
+            from .clef_engine import ClefEngineFeatures
             from .qwen4_native import Qwen4Engine
         except ImportError as ex:
-            raise YasakaniError(f"serve-clef requires yasakani[clef-full]: {ex}") from ex
+            raise YasakaniError(f"serve-clef requires yasakani[{extra}]: {ex}") from ex
         except (OSError, ValueError, KeyError, RuntimeError, SafetensorError) as ex:
             raise YasakaniError(f"cannot load Clef-2 checkpoint: {ex}") from ex
         # A BF16 KV cache keeps the decisions closest to the BF16 reference.
@@ -1696,7 +1697,7 @@ def cmd_serve_clef(args) -> int:
             qwen4.close()
             raise YasakaniError("--pointer-head requires a native library with yskn_qwen4_prefill_pointer support")
         try:
-            features = ClefVkFeatures(qwen4, path)
+            features = ClefEngineFeatures(qwen4, path)
         except (OSError, ValueError, KeyError, TypeError, SafetensorError) as ex:
             qwen4.close()
             raise YasakaniError(f"cannot read the Clef-2 output embedding: {ex}") from ex

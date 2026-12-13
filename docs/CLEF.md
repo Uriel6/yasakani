@@ -123,13 +123,15 @@ logit difference was `1.2e-7`. This comparison isolates the head.
 ## Native Qwen4 engine
 
 `serve-clef` can also run the backbone on YASAKANI's native Qwen4 engine. It
-needs `yskn_q4_prefill_hidden`, which returns every token's final hidden state;
-only the Vulkan engine (`src/qwen4_vk`) implements it so far, and the CUDA
-engine returns `YSKN_Q4_ERR_UNSUPPORTED`. Build the trellis
+needs `yskn_q4_prefill_hidden`, which returns every token's final hidden state.
+Use a current Vulkan (`src/qwen4_vk`) or CUDA (`-DYSKN_WITH_QWEN4=ON`)
+build. Pass `--dll FILE` to select the library. `--device cuda` without
+`--weights` still selects the original Transformers backend. Build the trellis
 kernel as described in `tools/convert/README.md`, convert the release once, then
 pass the converted weights and the PLE sidecar:
 
 ```sh
+python -m pip install './python[clef]'
 python tools/convert/qwen4_lnord_convert.py --checkpoint clef-2 --work work --out-dir out \
     --profiles p1_max32 --hc-dtype q8_32 --ple-mode q4 --cal-windows 32 --cal-len 1024 \
     --native tools/convert/native/build/bin/libyskn_trellis.so
