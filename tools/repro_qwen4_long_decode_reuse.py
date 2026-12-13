@@ -67,9 +67,12 @@ def main():
         start = time.perf_counter()
         usage = complete(messages, 64)["usage"]
         second_seconds = time.perf_counter() - start
-        cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", "unknown")
+        cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
         print(f"{label} turn 2: prompt_tokens={usage['prompt_tokens']} "
-              f"cached_tokens={cached_tokens} wall_seconds={second_seconds:.3f}", flush=True)
+              f"cached_tokens={'unknown' if cached_tokens is None else cached_tokens} "
+              f"wall_seconds={second_seconds:.3f}", flush=True)
+        if cached_tokens is None:
+            print(f"{label.capitalize()} trial inconclusive: the server did not report cached_tokens.", flush=True)
         if label == "long" and generated < 7000:
             print("Long trial inconclusive: turn 1 produced fewer than 7000 tokens.", flush=True)
 
