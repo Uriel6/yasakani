@@ -159,7 +159,8 @@ YSKN_Q4_API int32_t         yskn_q4_prefill_hidden(yskn_q4_engine* e,
                                                    int64_t out_capacity,
                                                    int32_t* out_next_tok);
 
-/* Vulkan Clef: one prefill from the current position. `spans` is [n_spans, 2] in
+/* Clef: one prefill from the current position. Check `prefill_pointer=1` in
+   `yskn_q4_build_info` before use. `spans` is [n_spans, 2] in
    half-open offsets relative to ids: nonempty source, then 1..32 ordered,
    nonoverlapping four-token query spans. Context <= 16384; source length S
    times field count F = n_spans - 1 must be <= 32768. `out_floats` is capacity

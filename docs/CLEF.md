@@ -142,8 +142,10 @@ original checkpoint is still required. The joint head and the tokenizer come
 from it, and so do the option rows, which are read from the BF16 output
 embedding rather than the quantized copy. The engine keeps a BF16 KV cache
 and generates no tokens. This backend scores text and JSON; requests with
-images are rejected. In this build `--pointer-head` requires the original
-BF16 backend, without `--weights` and `--ple`.
+images are rejected. For literal extraction add the same `--pointer-head`
+file as above. The native library must report `prefill_pointer=1` as well
+as `prefill_hidden=1`. A library without the requested capability is
+rejected at startup.
 
 On a GB10 (DGX Spark), build the trellis kernel with
 `-DYSKN_TRELLIS_CUDA_ARCHS=121`, and set `CU_CTX_SCHED_BLOCKING_SYNC` on the

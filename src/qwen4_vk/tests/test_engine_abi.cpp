@@ -851,6 +851,7 @@ void test_all_abi_symbols_and_build_info() {
   CHECK(bi.find("cast=1") != std::string::npos);
   CHECK(bi.find("loop_q4=1") != std::string::npos);
   CHECK(bi.find("prefill_hidden=1") != std::string::npos);
+  CHECK(bi.find("prefill_pointer=1") != std::string::npos);
 
   // NULL handle defaults
   CHECK(yskn_q4_kv_bytes_per_tok(nullptr) == YSKN_Q4_ROTG4_TOTAL_BYTES);

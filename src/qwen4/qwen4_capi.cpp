@@ -154,6 +154,16 @@ YSKN_Q4_API int32_t yskn_q4_prefill_hidden(yskn_q4_engine* e,
   return set_err(YSKN_Q4_ERR_UNSUPPORTED, "prefill_hidden is implemented by the Vulkan engine only");
 }
 
+YSKN_Q4_API int32_t yskn_qwen4_prefill_pointer(yskn_q4_engine* e, const int32_t* ids, int32_t n_tokens,
+                                               const int32_t* spans, int32_t n_spans, float* out, int32_t out_floats) {
+  clear_err();
+  if (!e || !e->eng || !ids || n_tokens <= 0 || n_tokens > 16384 ||
+      !spans || n_spans < 2 || n_spans > 33 || !out || out_floats <= 0) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid prefill_pointer arguments");
+  }
+  return set_err(YSKN_Q4_ERR_UNSUPPORTED, "prefill_pointer is implemented by the Vulkan engine only");
+}
+
 YSKN_Q4_API int32_t yskn_q4_step(yskn_q4_engine* e,
                                  int32_t tok_id,
                                  int32_t use_graph,

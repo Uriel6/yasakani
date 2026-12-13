@@ -42,6 +42,9 @@ class ClefVkFeatures:
         hidden = self.engine.prefill_hidden(ids)
         return hidden, self._output_rows(option_ids)
 
+    def clef_pointer_scores(self, ids: list[int], spans: list[list[int]]) -> np.ndarray:
+        return self.engine.clef_pointer_scores(ids, spans)
+
     def _output_rows(self, option_ids: Sequence[int]) -> np.ndarray:
         wanted = np.asarray(option_ids, dtype=np.int64)
         if wanted.size == 0:

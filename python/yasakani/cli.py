@@ -1655,8 +1655,6 @@ def cmd_serve_clef(args) -> int:
         raise YasakaniError("serve-clef needs both --weights and --ple for the native engine")
     if native and not 1 <= args.max_ctx <= 16384:
         raise YasakaniError("--max-ctx must be in [1, 16384] for Clef")
-    if native and args.pointer_head is not None:
-        raise YasakaniError("--pointer-head requires the BF16 backend without --weights and --ple")
     try:
         from safetensors import SafetensorError
         from .clef import ClefHead
@@ -1694,12 +1692,15 @@ def cmd_serve_clef(args) -> int:
         if not qwen4.supports_prefill_hidden:
             qwen4.close()
             raise YasakaniError("serve-clef requires a native library with yskn_q4_prefill_hidden support")
+        if pointer is not None and not qwen4.supports_clef_pointer:
+            qwen4.close()
+            raise YasakaniError("--pointer-head requires a native library with yskn_qwen4_prefill_pointer support")
         try:
             features = ClefVkFeatures(qwen4, path)
         except (OSError, ValueError, KeyError, TypeError, SafetensorError) as ex:
             qwen4.close()
             raise YasakaniError(f"cannot read the Clef-2 output embedding: {ex}") from ex
-        runner = SimpleNamespace(engine=features, tok=tokenizer, head=head, vision=None)
+        runner = SimpleNamespace(engine=features, tok=tokenizer, head=head, vision=None, pointer=pointer)
         return features, runner, None, [f"ready: Clef-2 text decisions at {base}/v1/systemone "
                                         f"(native engine, context {features.max_ctx} tokens)"]
 
