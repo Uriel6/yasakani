@@ -456,6 +456,14 @@ class ResponsesHttpTests(unittest.TestCase):
         r = c.getresponse()
         return r.status, dict(r.getheaders()), r.read()
 
+    def test_answer_reservation_is_chat_only(self):
+        _, runner, port = self._start_scripted()
+        code, _, raw = self._req(port, "POST", "/v1/responses",
+                                 {"input": "hi", "min_answer_tokens": -1, "thinking_budget": 3})
+        self.assertEqual(code, 200, raw)
+        self.assertEqual(json.loads(raw)["status"], "completed")
+        self.assertEqual((runner.calls[0].min_answer_tokens, runner.calls[0].thinking_budget), (0, 3))
+
     def test_nonstream_reasoning_and_text_plus_get_delete_and_store_false(self):
         def run_fn(params, emit, prepared):
             emit("reasoning", "Step 1. ")

@@ -1369,18 +1369,23 @@ def answer_aware_budget(params: ChatParams, context_room: int, in_reasoning: boo
         raise RequestError("min_answer_tokens must be a non-negative integer")
     # Constrained decoding needs one extra context slot for its logits step.
     constrained = isinstance(params.response_format, dict) and params.response_format.get("type") in ("json_object", "json_schema")
-    limit = min(context_room - int(constrained), params.max_tokens)
+    context_room -= int(constrained)
+    if reserve > params.max_tokens:
+        raise RequestError("min_answer_tokens exceeds max_tokens")
+    if reserve > context_room:
+        raise ContextLengthError("min_answer_tokens exceeds the remaining context after the prompt")
+    limit = min(context_room, params.max_tokens)
     if not in_reasoning:
         if reserve + 1 > limit:
             raise RequestError("min_answer_tokens leaves no room for the final EOS")
         return 0
-    if params.ignore_eos or params.thinking_budget <= 0:
-        raise RequestError("min_answer_tokens requires a positive thinking_budget and EOS handling")
+    if params.ignore_eos:
+        raise RequestError("min_answer_tokens requires EOS handling when thinking is enabled")
     # The closing </think> and the final EOS each consume one generation slot.
     available = limit - reserve - 2
     if available < 1:
         raise RequestError("min_answer_tokens leaves no room for thinking and closing tokens")
-    return min(params.thinking_budget, available)
+    return min(params.thinking_budget, available) if params.thinking_budget > 0 else available
 
 
 def _coerce_chat_params(p: Any, *, max_tokens_override: Optional[int] = None) -> ChatParams:

@@ -493,11 +493,13 @@ not fit into the context is answered with 400 and the error code `context_length
 `thinking_budget` (a number of tokens after which the thinking is closed and the answer starts; 0 = no limit) and
 `"thinking": {"type": "enabled"}` / `{"type": "disabled"}`. Tool calling is new and has been tested far less than plain chat.
 
-Qwen4 Chat Completions accepts `min_answer_tokens` (non-negative integer, default 0). With
-thinking enabled, a positive value reserves space for answer tokens, `</think>` and EOS within
-both the completion limit and remaining context. It can shorten an existing positive `thinking_budget`;
-it does not force an answer length. Requests without room for one thinking token, without a positive
-budget or with `ignore_eos` are rejected. With thinking disabled, only room for the requested answer and EOS is required.
+Qwen4 Chat Completions accepts `min_answer_tokens` (a non-negative integer; omitted, `null`, or `0` leaves generation unchanged).
+A positive value sets aside space for the answer or tool call, plus `</think>` and EOS, within both the effective
+completion limit and the context remaining after the prompt. The resulting thinking cap applies even when
+`thinking_budget` is unset and has no configured default, or is `0`. With a positive `thinking_budget`, the lower cap wins.
+With thinking disabled, generation is unchanged, but there must still be room for the requested answer and EOS.
+Invalid or impossible reservations (including no room for at least one thinking token when thinking is enabled,
+or `ignore_eos: true` with thinking enabled) return HTTP 400. A reservation does not force a minimum answer length.
 
 Since 0.1.4 `tool_choice` `"required"` and a named function (`{"type": "function", "function": {"name": "get_weather"}}`) are accepted
 too (contributed in [#8](https://github.com/yasakani-dev/yasakani/pull/8)), but not enforced: the engine has no constrained decoding, so the request runs as `"auto"` and the

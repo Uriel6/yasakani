@@ -5,10 +5,12 @@ and the 4 declarative model families (Qwen3.8, Gemma 4, Qwen4, Inkling-2 Win+HF)
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import unittest
@@ -1382,10 +1384,8 @@ class TurnOrchestratorTokenStepTests(unittest.TestCase):
             for reserve in [0, 6]:
                 p = parse_chat_request(dict(body, min_answer_tokens=reserve, **control), cfg)
                 self.assertFalse(runner.prepare_checked(p)[1])
-            for reserve in [7, 8]:
-                with self.assertRaisesRegex(RequestError, "min_answer_tokens"):
-                    runner.prepare_checked(parse_chat_request(dict(body, min_answer_tokens=reserve, **control), cfg))
-            self.assertFalse(engine.prefill_calls)
+                usage = runner.run(p, lambda *_: None)
+                self.assertEqual((usage.reasoning_tokens, usage.finish), (0, "stop"))
 
     def test_qwen4_answer_reservation(self):
         from yasakani.server import ServerConfig, parse_chat_request
@@ -1408,9 +1408,84 @@ class TurnOrchestratorTokenStepTests(unittest.TestCase):
             self.assertEqual(usage.reasoning_tokens, expected)
             self.assertEqual(p.thinking_budget, 120)
             self.assertEqual(usage.completion_tokens, min(cap, context - usage.prompt_tokens))
-        for invalid in [dict(min_answer_tokens=126), dict(ignore_eos=True), dict(thinking_budget=0)]:
-            with self.assertRaisesRegex(RequestError, "min_answer_tokens"):
-                runner.run(parse_chat_request(dict(body, **invalid), cfg), lambda *_: None)
+
+    def test_qwen4_reservation_default_and_unbounded_budget(self):
+        from yasakani.server import ServerConfig, parse_chat_request
+
+        cfg = ServerConfig(qwen4=True, default_thinking_budget=0)
+        body = dict(messages=[{"role": "user", "content": "hi"}], temperature=0,
+                    max_tokens=12, loop_guard=False)
+        fmt = _FakeQwen4Formatter()
+        a = fmt.tok.str_to_id["a"]
+        for budget in ({}, {"thinking_budget": 0}, {"thinking_budget": 1}, {"thinking_budget": 3}):
+            for reserve in ({}, {"min_answer_tokens": 0}, {"min_answer_tokens": None}, {"min_answer_tokens": 8}):
+                with self.subTest(budget=budget, reserve=reserve):
+                    p = parse_chat_request(dict(body, **budget, **reserve), cfg)
+                    eng = _FakeQwen4Engine(fmt, script=[a] * 12, supports_draft=False)
+                    runner = TurnOrchestrator(Qwen4EngineAdapter(eng), Qwen4Dialect(fmt))
+                    events = []
+                    usage = runner.run(p, lambda *event: events.append(event))
+                    result = (events, usage.completion_tokens, usage.reasoning_tokens, usage.finish)
+                    if not reserve:
+                        baseline = result
+                    elif not reserve["min_answer_tokens"]:
+                        self.assertEqual(result, baseline)
+                    else:
+                        expected = min(budget.get("thinking_budget") or 2, 2)
+                        self.assertEqual((usage.reasoning_tokens, usage.finish), (expected, "length"))
+                        self.assertEqual("".join(v for k, v in events if k == "content"), "a" * (11 - expected))
+
+    def test_qwen4_reservation_http_rejections(self):
+        from yasakani.qwen4_runner import Qwen4Runner
+        from yasakani.server import ApiState, ServerConfig, bind
+
+        fmt = _FakeQwen4Formatter()
+        engine = _FakeQwen4Engine(fmt, supports_draft=False, max_ctx=80)
+        state = ApiState(ServerConfig(host="127.0.0.1", port=0, qwen4=True, default_thinking_budget=0))
+        state.runner = Qwen4Runner(engine, fmt)
+        httpd = bind(state)
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        body = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=7, stream=True)
+        cases = [
+            ({"min_answer_tokens": value}, 400, "min_answer_tokens must be a non-negative integer")
+            for value in (-1, 1.5, True, "2")
+        ] + [
+            ({"min_answer_tokens": 8}, 400, "min_answer_tokens exceeds max_tokens"),
+            ({"min_answer_tokens": 78, "max_tokens": 128}, "context_length_exceeded",
+             "min_answer_tokens exceeds the remaining context after the prompt"),
+            ({"min_answer_tokens": 78, "max_tokens": 128, "thinking": {"type": "disabled"}},
+             "context_length_exceeded", "min_answer_tokens exceeds the remaining context after the prompt"),
+            ({"min_answer_tokens": 5}, 400, "min_answer_tokens leaves no room for thinking and closing tokens"),
+            ({"min_answer_tokens": 7, "thinking": {"type": "disabled"}}, 400,
+             "min_answer_tokens leaves no room for the final EOS"),
+            ({"min_answer_tokens": 8, "thinking": {"type": "disabled"}}, 400,
+             "min_answer_tokens exceeds max_tokens"),
+            ({"min_answer_tokens": 2, "ignore_eos": True}, 400,
+             "min_answer_tokens requires EOS handling when thinking is enabled"),
+        ]
+        for fields, error_code, message in cases:
+            with self.subTest(fields=fields):
+                conn = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+                try:
+                    conn.request("POST", "/v1/chat/completions", json.dumps(dict(body, **fields)),
+                                 {"Content-Type": "application/json"})
+                    res = conn.getresponse()
+                    raw = res.read()
+                    self.assertEqual(res.status, 400, raw)
+                    self.assertEqual(json.loads(raw), {"error": {
+                        "type": "invalid_request_error", "code": error_code, "message": message,
+                    }})
+                    self.assertFalse(engine.prefill_calls)
+                    conn.request("GET", "/metrics")
+                    metrics = conn.getresponse()
+                    self.assertEqual(metrics.status, 200)
+                    lines = metrics.read().splitlines()
+                    self.assertIn(b"yasakani_prompt_tokens_total 0", lines)
+                    self.assertIn(b"yasakani_completion_tokens_total 0", lines)
+                finally:
+                    conn.close()
 
     def test_qwen4_rollback_exact_truncate_and_single_tool_stop(self) -> None:
         fmt = _FakeQwen4Formatter()
