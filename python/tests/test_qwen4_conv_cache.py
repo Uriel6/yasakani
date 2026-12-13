@@ -301,6 +301,52 @@ class TestQwen4ConvCache(unittest.TestCase):
             nxt2, cached2 = eng.read_prompt(B + [5])           # and B comes back too
             self.assertEqual((nxt2, cached2), (_alone(B + [5]), len(B)))
 
+    def test_interleaved_agent_restores_prompt_before_reformatted_generation(self):
+        mock = StateMockDll()
+        eng, cache = self._cached_engine(mock, limit=GRAIN)
+        with eng:
+            self.assertEqual(eng.read_prompt(A), (_alone(A), 0))
+            for tok in (40, 41, 42):
+                eng.step(tok)
+            self.assertEqual(eng.read_prompt(B), (_alone(B), 0))
+            self.assertEqual(cache.status()["saves"], 1)
+            before = mock.stats["prefill_tokens"]
+            # The client renders the assistant/tool history differently from the generated suffix.
+            prompt = A + [70, 71, 72, 73]
+            self.assertEqual(eng.read_prompt(prompt), (_alone(prompt), len(A)))
+            self.assertEqual(mock.stats["prefill_tokens"] - before, 4)
+            status = cache.status()
+            self.assertEqual(status["restores"], 1)
+            self.assertEqual(status["tokens_avoided"], len(A))
+            self.assertEqual(status["exact_hits"], 0)  # A is a prefix, not the entire prompt.
+
+    def test_unavailable_prompt_checkpoint_still_saves_the_current_state(self):
+        mock = StateMockDll(support_truncate=False)
+        eng, cache = self._cached_engine(mock)
+        with eng:
+            eng.read_prompt(A)
+            eng.step(40)
+            eng.read_prompt(B)
+            prompt = A + [40, 41]
+            before = mock.stats["prefill_tokens"]
+            self.assertEqual(eng.read_prompt(prompt), (_alone(prompt), len(A) + 1))
+            self.assertEqual(mock.stats["prefill_tokens"] - before, 1)
+            self.assertEqual(cache.status()["restores"], 1)
+
+    def test_live_agent_still_reuses_the_prompt_boundary(self):
+        mock = StateMockDll()
+        eng, cache = self._cached_engine(mock)
+        with eng:
+            eng.read_prompt(A)
+            for tok in (40, 41, 42):
+                eng.step(tok)
+            prompt = A + [70, 71]
+            before = mock.stats["prefill_tokens"]
+            self.assertEqual(eng.read_prompt(prompt), (_alone(prompt), len(A)))
+            self.assertEqual(mock.stats["prefill_tokens"] - before, 2)
+            self.assertEqual(cache.status()["saves"], 0)
+            self.assertEqual(cache.status()["restores"], 0)
+
     def test_exact_hit_needs_no_reading(self):
         mock = StateMockDll(support_truncate=False)
         eng, cache = self._cached_engine(mock)

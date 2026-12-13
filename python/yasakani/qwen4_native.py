@@ -861,6 +861,7 @@ class Qwen4Engine:
         self._reset_error: Optional[str] = None
         self._handle: Any = None
         self._fed_ids: List[int] = []
+        self._prompt_boundary = 0
         self._fed_mm_sig: Optional[Tuple[Any, ...]] = None
         self._last_pred: Optional[int] = None
         self._vision_path: Optional[str] = None
@@ -1339,6 +1340,7 @@ class Qwen4Engine:
 
     def _reset_locked(self) -> None:
         self._fed_ids.clear()
+        self._prompt_boundary = 0
         self._fed_mm_sig = None
         self._last_pred = None
         try:
@@ -1617,16 +1619,31 @@ class Qwen4Engine:
             rc = int(self._f["yskn_q4_state_restore"](self._handle, buf.ptr, C.c_uint64(int(n))))
             self._check(rc, "yskn_q4_state_restore", recover=rc not in (STATUS_ERR_FORMAT, STATUS_ERR_INVALID_ARG))
             self._fed_ids = [int(t) for t in tokens]
+            self._prompt_boundary = 0
             self._fed_mm_sig = None
             self._last_pred = None if last_pred is None else int(last_pred)
             self._had_cancel = False
             self._doubtful = False
 
-    def _read_prompt_cached(self, ids: List[int]) -> Optional[Tuple[int, int]]:
-        """Case 4 of :meth:`read_prompt` with the conversation cache: save the conversation held now, then continue a saved
-        one that is a prefix of ``ids``.  None when no saved one serves (the caller reads the prompt from scratch)."""
+    def _cache_save_tokens(self, *, keep: int = 0) -> Optional[List[int]]:
+        if self._fed_mm_sig is not None or self._doubtful:
+            return None
         cache = self.conv_cache
-        held = self._fed_ids if self._fed_mm_sig is None else None
+        pos = self._prompt_boundary
+        if cache.limit > 0 and max(keep, cache.min_tokens) <= pos < len(self._fed_ids):
+            # The API client may re-render generated tokens differently. Save the live checkpoint before that suffix.
+            try:
+                self.truncate(pos)
+            except Qwen4Error:
+                # A recovered engine is empty; a failed reset must still abort the request.
+                self._need_open()
+                return None
+        return self._fed_ids
+
+    def _read_prompt_cached(self, ids: List[int], *, keep: int = 0) -> Optional[Tuple[int, int]]:
+        """Save the outgoing state, then continue a saved prefix of ``ids`` if there is one."""
+        cache = self.conv_cache
+        held = self._cache_save_tokens(keep=keep)
         cand = cache.switch(self, held, self._last_pred, ids)
         # A cache miss after a failed restore is usable only if the engine recovered.
         self._need_open()
@@ -1692,6 +1709,8 @@ class Qwen4Engine:
                 return False
             self._check(rc, "yskn_q4_truncate", recover=True)
             del self._fed_ids[target:]
+            if target < self._prompt_boundary:
+                self._prompt_boundary = 0
             self._last_pred = None
             return True
 
@@ -1715,65 +1734,74 @@ class Qwen4Engine:
             raise ValueError("read_prompt requires at least one token ID")
         with self._lock:
             self._need_open()
-            if self._fed_mm_sig is not None:
-                # Never alias a pure-text prompt onto a live multimodal state with non-zero MRoPE delta / injected embeds.
-                # With the conversation cache, a saved text conversation that is a prefix of the prompt (the one held before
-                # the image came, see read_prompt_multimodal) is restored instead: restore_state puts back a text state
-                # (rope delta 0, its own checkpoints and drafter position), and only the rest of the prompt is read.
-                self.reset()
-                if self.conv_cache is not None:
-                    got = self._read_prompt_cached(ids)
-                    if got is not None:
-                        return got
-                nxt = self.prefill(ids)
-                return nxt, 0
-            fed = self._fed_ids
-            lcp = 0
-            lim = min(len(fed), len(ids))
-            while lcp < lim and fed[lcp] == ids[lcp]:
-                lcp += 1
+            result = self._read_prompt(ids)
+            self._prompt_boundary = len(ids)
+            return result
 
-            # Case 1: Exact match with live state — reuse cached prediction directly (0 prefill work!),
-            # UNLESS cancel() was called since the last reset/prefill (which leaves C++ cancel_flag_ armed).
-            if not self._had_cancel and lcp == len(fed) == len(ids) and self._last_pred is not None:
-                return int(self._last_pred), len(ids)
-
-            # Case 2: Prompt strictly extends live state — prefill only the suffix!
-            if lcp == len(fed) and len(ids) > len(fed) and lcp > 0:
-                nxt = self.prefill(ids[lcp:])
-                return nxt, lcp
-
-            target_pos = (lcp if lcp < len(ids) else lcp - 1) if lcp > 0 else 0
-            cache = self.conv_cache
-            cache_saved_current = False
-            if cache is not None:
-                cand = cache.find(ids)
-                if cand is not None and len(cand.tokens) > target_pos:
-                    got = self._read_prompt_cached(ids)
-                    if got is not None:
-                        return got
-                    # A failed restore may have reset the live context.
-                    target_pos = min(target_pos, len(self._fed_ids))
-                    cache_saved_current = True
-                elif fed and (len(fed) - target_pos) >= cache.min_tokens:
-                    # Save the outgoing conversation BEFORE `yskn_q4_truncate` overwrites its suffix!
-                    cache.save(self, fed, self._last_pred, protect=cand)
-                    cache_saved_current = True
-
-            # Case 3: Shorter common prefix — try optional native snapshot rollback (`yskn_q4_truncate`)
-            if target_pos > 0 and self.truncate(target_pos):
-                nxt = self.prefill(ids[target_pos:])
-                return nxt, target_pos
-
-            # Case 4: Full reset + fresh prefill (with the conversation cache: save the conversation held now and continue a
-            # saved one when there is one for this prompt)
-            if cache is not None and not cache_saved_current:
+    def _read_prompt(self, ids: List[int]) -> Tuple[int, int]:
+        # Caller holds the engine lock.
+        if self._fed_mm_sig is not None:
+            # Never alias a pure-text prompt onto a live multimodal state with non-zero MRoPE delta / injected embeds.
+            # With the conversation cache, a saved text conversation that is a prefix of the prompt (the one held before
+            # the image came, see read_prompt_multimodal) is restored instead: restore_state puts back a text state
+            # (rope delta 0, its own checkpoints and drafter position), and only the rest of the prompt is read.
+            self.reset()
+            if self.conv_cache is not None:
                 got = self._read_prompt_cached(ids)
                 if got is not None:
                     return got
-            self.reset()
             nxt = self.prefill(ids)
             return nxt, 0
+        fed = self._fed_ids
+        lcp = 0
+        lim = min(len(fed), len(ids))
+        while lcp < lim and fed[lcp] == ids[lcp]:
+            lcp += 1
+
+        # Case 1: Exact match with live state — reuse cached prediction directly (0 prefill work!),
+        # UNLESS cancel() was called since the last reset/prefill (which leaves C++ cancel_flag_ armed).
+        if not self._had_cancel and lcp == len(fed) == len(ids) and self._last_pred is not None:
+            return int(self._last_pred), len(ids)
+
+        # Case 2: Prompt strictly extends live state — prefill only the suffix!
+        if lcp == len(fed) and len(ids) > len(fed) and lcp > 0:
+            nxt = self.prefill(ids[lcp:])
+            return nxt, lcp
+
+        target_pos = (lcp if lcp < len(ids) else lcp - 1) if lcp > 0 else 0
+        cache = self.conv_cache
+        cache_saved_current = False
+        if cache is not None:
+            cand = cache.find(ids)
+            if cand is not None and len(cand.tokens) > target_pos:
+                got = self._read_prompt_cached(ids, keep=target_pos)
+                if got is not None:
+                    return got
+                # A failed restore may have reset the live context.
+                target_pos = min(target_pos, len(self._fed_ids))
+                cache_saved_current = True
+            elif fed and (len(fed) - target_pos) >= cache.min_tokens:
+                # Save before rollback overwrites the outgoing prompt boundary.
+                held = self._cache_save_tokens(keep=target_pos)
+                if held:
+                    cache.save(self, held, self._last_pred, protect=cand)
+                    cache_saved_current = True
+                target_pos = min(target_pos, len(self._fed_ids))
+
+        # Case 3: Shorter common prefix — try optional native snapshot rollback (`yskn_q4_truncate`)
+        if target_pos > 0 and self.truncate(target_pos):
+            nxt = self.prefill(ids[target_pos:])
+            return nxt, target_pos
+
+        # Case 4: Full reset + fresh prefill (with the conversation cache: save the conversation held now and continue a
+        # saved one when there is one for this prompt)
+        if cache is not None and not cache_saved_current:
+            got = self._read_prompt_cached(ids)
+            if got is not None:
+                return got
+        self.reset()
+        nxt = self.prefill(ids)
+        return nxt, 0
 
     def read_prompt_multimodal(
         self,
@@ -1809,14 +1837,13 @@ class Qwen4Engine:
                     nxt = self.prefill(ids[lcp:])
                     return nxt, lcp
             cache = self.conv_cache
-            if cache is not None and self._fed_mm_sig is None and self._fed_ids and not self._doubtful:
-                # The text conversation held now is about to be dropped for a prompt with images: save it (as read_prompt does
-                # for a conversation that loses the engine), so that the next text turn of it continues from here.  A failed
-                # save only costs that turn a full read.
-                try:
-                    cache.save(self, self._fed_ids, None if self._had_cancel else self._last_pred)
-                except Exception:                  # noqa: BLE001
-                    pass
+            if cache is not None:
+                held = self._cache_save_tokens()
+                if held:
+                    try:
+                        cache.save(self, held, None if self._had_cancel else self._last_pred)
+                    except Exception:                  # noqa: BLE001
+                        pass
             self.reset()
             nxt = self.prefill_multimodal(
                 ids,
