@@ -48,6 +48,7 @@ class ChatParams:
     tool_choice: Optional[str] = None          # "required": a call must be made (tool_choice "required" or a named function)
     response_format: Optional[dict] = None     # OpenAI response_format: {"type": "json_object"} or {"type": "json_schema", ...}
     parallel_tool_calls: bool = True           # False: stop after emitting the first valid tool call
+    include_generation_details: bool = False
 
 
 @dataclass
@@ -72,6 +73,7 @@ class Usage:
     spec: Optional[dict] = None                # speculative drafter telemetry: draft_mode, draft_passes, tokens_per_pass
     stop_sequence: Optional[str] = None
     vision: Optional[dict] = None              # multimodal request: {"images": N, "image_tokens": M}
+    generation_details: Optional[dict] = None
 
 
 class StopFilter:

@@ -39,7 +39,11 @@ class PreparedTurn:
 
 @runtime_checkable
 class OutputStreamProto(Protocol):
-    """Incremental token-ID stream parser emitting ``(kind, payload)`` events."""
+    """Incremental token-ID stream parser emitting ``(kind, payload)`` events.
+
+    A parser may also expose ``generation_phase`` (``reasoning``, ``answer``,
+    or ``tool_call``) for opted-in length termination metadata.
+    """
 
     seen: int
     in_reasoning: bool

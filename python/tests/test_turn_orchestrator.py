@@ -5,10 +5,12 @@ and the 4 declarative model families (Qwen3.8, Gemma 4, Qwen4, Inkling-2 Win+HF)
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import unittest
@@ -63,6 +65,8 @@ from yasakani.inkling2 import (
     T_TEXT,
     T_THINKING,
 )
+from yasakani.qwen4_runner import Qwen4Runner
+from yasakani.server import ApiState, ServerConfig, bind
 from yasakani.qwen4_tokenizer import (
     EOS_IDS as Q4_EOS_IDS,
     THINK_CLOSE_ID as Q4_THINK_CLOSE,
@@ -598,6 +602,156 @@ class _FakeQwen4Engine:
 
     def end_logits(self) -> None:
         self.end_logits_calls += 1
+
+
+class GenerationDetailsHTTPTests(unittest.TestCase):
+    USAGE_KEYS = {
+        "prompt_tokens", "completion_tokens", "total_tokens",
+        "prompt_tokens_details", "completion_tokens_details",
+    }
+    TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"],
+    }}}]
+    TOOL_XML = "\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n"
+
+    def setUp(self):
+        self.fmt = _FakeQwen4Formatter()
+        self.a, self.b = (self.fmt.tok.str_to_id[t] for t in ("a", "b"))
+        self.state = ApiState(ServerConfig(host="127.0.0.1", port=0, qwen4=True, default_thinking_budget=0))
+        httpd = bind(self.state)
+        self.port = httpd.server_address[1]
+        self.addCleanup(httpd.server_close)
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(httpd.shutdown)
+
+    def chat(self, script, *, stream=False, max_ctx=4096, **body):
+        engine = _FakeQwen4Engine(self.fmt, script=script, max_ctx=max_ctx, supports_draft=False)
+        self.state.runner = Qwen4Runner(engine, self.fmt, draft_policy="off")
+        body = dict(messages=[{"role": "user", "content": "hi"}], temperature=0, seed=1, **body)
+        if stream:
+            body.update(stream=True, stream_options={"include_usage": True})
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
+            conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            raw = response.read().decode()
+        self.assertEqual(response.status, 200, raw)
+        if stream:
+            events = [line[6:] for line in raw.splitlines() if line.startswith("data: ")]
+            self.assertEqual(events.pop(), "[DONE]")
+            chunks = [json.loads(event) for event in events]
+            self.assertTrue(all("usage" not in chunk for chunk in chunks[:-1]))
+            self.assertEqual(chunks[-1]["choices"], [])
+            finish = chunks[-2]["choices"][0]["finish_reason"]
+            usage = chunks[-1]["usage"]
+            payload = [chunk["choices"] for chunk in chunks[:-1]]
+        else:
+            obj = json.loads(raw)
+            finish = obj["choices"][0]["finish_reason"]
+            usage = obj["usage"]
+            payload = obj["choices"]
+        return finish, usage, payload
+
+    def test_default_usage_keys(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                finish, usage, _ = self.chat([self.a, self.b], max_tokens=2, stream=stream)
+                self.assertEqual(finish, "length")
+                self.assertEqual(set(usage), self.USAGE_KEYS)
+
+    def test_length_phases(self):
+        cases = (
+            ("reasoning", [self.a, self.b], {}, False),
+            ("answer", [self.fmt.think_end, self.a], {}, False),
+            ("tool_call", [self.fmt.tool_call_open, self.a], {"tools": self.TOOLS, "thinking": {"type": "disabled"}}, False),
+            ("answer", [self.a, self.b, self.a], {"thinking_budget": 1}, True),
+        )
+        for stream in (False, True):
+            for phase, script, opts, exhausted in cases:
+                with self.subTest(stream=stream, phase=phase, exhausted=exhausted):
+                    kw = dict(max_tokens=len(script), stream=stream, **opts)
+                    baseline = self.chat(script, **kw)
+                    finish, usage, payload = self.chat(script, include_generation_details=True, **kw)
+                    self.assertEqual(finish, "length")
+                    self.assertEqual(usage.pop("generation_details", None), {
+                        "termination_phase": phase, "termination_cause": "max_tokens",
+                        "thinking_budget_exhausted": exhausted,
+                    })
+                    self.assertEqual((finish, usage, payload), baseline)
+
+    def test_context_limit(self):
+        for constrained in (False, True):
+            with self.subTest(constrained=constrained):
+                kw = dict(max_tokens=200, max_ctx=72, loop_guard=False)
+                if constrained:
+                    kw.update(thinking={"type": "disabled"}, response_format={"type": "json_object"})
+                    script = self.fmt.tok.tokenize_segment('{"a":"' + "a" * 80)
+                else:
+                    script = [self.fmt.think_end] + [self.a, self.b] * 40
+                baseline = self.chat(script, **kw)
+                finish, usage, payload = self.chat(script, include_generation_details=True, **kw)
+                self.assertEqual(finish, "length")
+                self.assertEqual(usage.pop("generation_details", None), {
+                    "termination_phase": "answer", "termination_cause": "context_limit", "thinking_budget_exhausted": False,
+                })
+                self.assertEqual((finish, usage, payload), baseline)
+
+    def test_loop_guard_alignment(self):
+        cases = (
+            ("answer", [self.fmt.think_end] + [self.a, self.b] * loopguard.RUN_ANSWER, 4096, "loop_guard"),
+            ("reasoning", [self.a, self.b] * loopguard.RUN_REASONING, loopguard.RUN_REASONING + loopguard.PERIOD_MAX + 4, "max_tokens"),
+        )
+        for where, script, limit, cause in cases:
+            with self.subTest(where=where):
+                baseline = self.chat(script, max_tokens=limit)
+                finish, usage, payload = self.chat(script, max_tokens=limit, include_generation_details=True)
+                self.assertEqual(finish, "length")
+                self.assertEqual(usage["loop_guard"]["where"], where)
+                self.assertEqual(usage.pop("generation_details", None), {
+                    "termination_phase": "answer", "termination_cause": cause, "thinking_budget_exhausted": False,
+                })
+                self.assertEqual(set(usage), self.USAGE_KEYS | {"loop_guard"})
+                self.assertEqual((finish, usage, payload), baseline)
+
+    def test_stop_and_tool_calls_are_unchanged(self):
+        xml = self.fmt.tok.tokenize_segment(self.TOOL_XML)
+        cases = (
+            ("stop", [self.fmt.think_end, self.a, self.fmt.im_end], {}),
+            ("stop", [self.a, self.b, self.fmt.im_end], {"thinking_budget": 1}),
+            ("tool_calls", [self.fmt.think_end, self.fmt.tool_call_open, *xml, self.fmt.tool_call_close, self.fmt.im_end], {"tools": self.TOOLS}),
+        )
+        for stream in (False, True):
+            for reason, script, opts in cases:
+                with self.subTest(stream=stream, reason=reason):
+                    kw = dict(max_tokens=64, stream=stream, **opts)
+                    baseline = self.chat(script, **kw)
+                    actual = self.chat(script, include_generation_details=True, **kw)
+                    self.assertEqual(actual[0], reason)
+                    self.assertEqual(set(actual[1]), self.USAGE_KEYS)
+                    self.assertEqual(actual, baseline)
+
+    def test_required_tool_fallback_phase(self):
+        xml = self.fmt.tok.tokenize_segment(self.TOOL_XML)
+        prefix = [self.a, self.fmt.think_end]
+        script = prefix + [self.b] * 7 + xml
+        kw = dict(tools=self.TOOLS, tool_choice="required")
+        baseline = self.chat(script, max_tokens=9, **kw)
+        finish, usage, payload = self.chat(script, max_tokens=9, include_generation_details=True, **kw)
+        self.assertEqual(finish, "length")
+        self.assertEqual(usage["completion_tokens_details"], {"reasoning_tokens": 1})
+        self.assertEqual(usage.pop("generation_details", None), {
+            "termination_phase": "tool_call", "termination_cause": "max_tokens", "thinking_budget_exhausted": False,
+        })
+        self.assertEqual((finish, usage, payload), baseline)
+        # With room, the same fallback still emits the completed call and uses the retained prefix accounting.
+        completed = prefix + [self.b, self.fmt.im_end] + xml + [self.fmt.tool_call_close]
+        finish, usage, payload = self.chat(completed, max_tokens=64, include_generation_details=True, **kw)
+        self.assertEqual(finish, "tool_calls")
+        self.assertEqual(set(usage), self.USAGE_KEYS)
+        self.assertEqual(usage["completion_tokens"], 2 + len(xml) + 2)
+        self.assertEqual(usage["completion_tokens_details"], {"reasoning_tokens": 1})
+        self.assertEqual(payload[0]["message"]["tool_calls"][0]["function"]["name"], "get_weather")
 
 
 class _FakeInk2Formatter:

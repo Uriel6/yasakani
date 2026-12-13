@@ -412,7 +412,8 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False, *,
         thinking_budget=thinking_budget, template_kwargs=kw, tools=tools,
         tool_choice="required" if tools and (choice == "required" or forced) else None,
         response_format=response_format,
-        parallel_tool_calls=True if parallel_tc is None else parallel_tc)
+        parallel_tool_calls=True if parallel_tc is None else parallel_tc,
+        include_generation_details=body.get("include_generation_details") is True)
 
 
 def seeded_tool_call_id(seed: int, index: int = 0, *, turn_salt: Optional[int] = None) -> str:
@@ -439,6 +440,8 @@ def usage_json(u: Usage) -> dict:
         d["prompt_tokens_details"].update(image_tokens=int(v.get("image_tokens", 0)), images=int(v["images"]))
     if u.loop_guard:
         d["loop_guard"] = u.loop_guard
+    if u.generation_details:
+        d["generation_details"] = u.generation_details
     return d
 
 
