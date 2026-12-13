@@ -10,6 +10,7 @@ from accelerate import init_empty_weights
 from safetensors import safe_open
 from torch import nn
 from transformers import Qwen2VLImageProcessorPil, Qwen4MoeConfig, Qwen4MoeModel
+from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
 
 
 class _NgramRows(nn.Module):
@@ -28,7 +29,7 @@ class _NgramRows(nn.Module):
     @property
     def weight(self):
         # Qwen4 queries .weight.device before issuing the lookup.
-        return self.shard_0.weight
+        return self.get_parameter("shard_0.weight")
 
     def forward(self, ids):
         flat = ids.flatten()
@@ -36,7 +37,8 @@ class _NgramRows(nn.Module):
         output = self.weight.new_empty((flat.numel(), self.width))
         for group in groups.unique().tolist():
             positions = groups == group
-            output[positions] = self.get_submodule(f"shard_{group}")(flat[positions] % self.rows)
+            weight = self.get_parameter(f"shard_{group}.weight")
+            output[positions] = nn.functional.embedding(flat[positions] % self.rows, weight)
         return output.view(*ids.shape, self.width)
 
 
@@ -46,7 +48,9 @@ class ClefCheckpoint:
     def __init__(self, path: Path, device: str):
         backbone = Qwen4MoeConfig.from_pretrained(path, local_files_only=True)
         config = backbone.text_config
-        if (config.hidden_size, config.num_hidden_layers, config.vocab_size) != (2048, 40, 248320):
+        if not isinstance(config, Qwen4MoeTextConfig):
+            raise TypeError("expected a Qwen4 MoE text configuration")
+        if (config.hidden_size, config.num_hidden_layers, config.vocab_size) != (2048, 40, 248320) or not config.ple_layer_ids:
             raise ValueError("expected Clef-2 Qwen4-35B-A3B text configuration")
         backbone._attn_implementation = "sdpa"
         with init_empty_weights():
@@ -92,9 +96,16 @@ class ClefCheckpoint:
         tokens = torch.tensor([ids], device=self.device)
         media = {}
         if visual is not None:
-            media = dict(pixel_values=visual.pixel_values.to(self.device),
-                         image_grid_thw=visual.image_grid_thw.to(self.device),
-                         mm_token_type_ids=(tokens == self.model.config.image_token_id).int())
+            media = {
+                "pixel_values": visual.pixel_values.to(self.device),
+                "image_grid_thw": visual.image_grid_thw.to(self.device),
+                "mm_token_type_ids": (tokens == self.model.config.image_token_id).int(),
+            }
         result = self.model(input_ids=tokens, attention_mask=torch.ones_like(tokens),
                             use_cache=False, return_dict=True, **media)
         return result.last_hidden_state[0].float().cpu().numpy(), self.output[option_ids].float().numpy()
+
+    def clef_pointer_scores(self, ids: list[int], spans: list[list[int]]):
+        from ._clef_capture import capture
+
+        return capture(self.model, self.device, ids, spans)

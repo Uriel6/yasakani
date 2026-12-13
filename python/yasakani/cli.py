@@ -1659,6 +1659,13 @@ def cmd_serve_clef(args) -> int:
         raise YasakaniError(f"serve-clef requires yasakani[clef-full]: {ex}") from ex
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, model_id="Cloudflare/clef-2")
     cfg.decisions_only = True
+    pointer = None
+    if getattr(args, "pointer_head", None) is not None:
+        try:
+            from .clef_pointer import ClefPointer
+            pointer = ClefPointer(args.pointer_head)
+        except (ImportError, OSError, ValueError) as exc:
+            raise YasakaniError(f"cannot load Clef pointer: {exc}") from exc
 
     def setup(_state, cfg, base):
         try:
@@ -1667,7 +1674,7 @@ def cmd_serve_clef(args) -> int:
             engine = ClefCheckpoint(path, args.device)
         except (OSError, ValueError, KeyError, RuntimeError, SafetensorError) as ex:
             raise YasakaniError(f"cannot load Clef-2 checkpoint: {ex}") from ex
-        runner = SimpleNamespace(engine=engine, tok=tokenizer, head=head, vision=engine.processor)
+        runner = SimpleNamespace(engine=engine, tok=tokenizer, head=head, pointer=pointer, vision=engine.processor)
         return None, runner, None, [f"ready: Clef-2 BF16 decisions at {base}/v1/systemone"]
 
     return cli_common.run_serve(args, cfg, setup, hooks=cli_common.hooks_from_cli_module(sys.modules[__name__]))
@@ -1691,6 +1698,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("serve-clef", help="serve text and image decisions from a full local Cloudflare/clef-2 checkpoint")
     sp.add_argument("--checkpoint", required=True, metavar="DIR", help="original BF16 checkpoint and joint head")
+    sp.add_argument("--pointer-head", metavar="NPZ", help="optional Clef pointer-v2 weights for literal extraction")
     sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="backbone device (default: cpu)")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT)

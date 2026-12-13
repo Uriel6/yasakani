@@ -1,9 +1,9 @@
-# Clef-2 text and image decisions
+# Clef-2 decisions and optional literal extraction
 
 ## Original Cloudflare checkpoint
 
 Use `serve-clef` for the original BF16 text and vision backbone and its matching joint
-head. This is a decision-only Transformers backend. It needs no `.yskn`
+head. This Transformers backend defaults to decisions only. It needs no `.yskn`
 conversion, Swift weights or native library. It loads local safetensors,
 not Python code from the checkpoint.
 
@@ -18,8 +18,41 @@ and gathers n-gram rows on demand. On a machine with limited RAM, paging
 through the experts can make requests slow. `--device cuda` places the text and vision
 layers on the GPU while keeping n-gram and output lookups on CPU.
 The head computes in FP32. The model ID is `Cloudflare/clef-2`.
-Use `POST /v1/systemone` with the example below. Generation and extraction
-routes return 404 in this mode. Text requests skip the vision pass.
+Use `POST /v1/systemone` with the example below. Generation routes always
+return 404. Extraction is disabled unless a pointer head is supplied.
+Text requests skip the vision pass.
+
+## Optional pointer head
+
+The [50K pointer-v2 release](https://huggingface.co/audreyt/clef-2-pointer/tree/ef429083eb5f81d6401a4e9ecb6a21b18d72b414)
+provides `clef-pointer-v2-50k.npz` separately from the original weights.
+Verify the file's SHA-256 against the release manifest. Then start the
+server with both paths:
+
+```sh
+yasakani serve-clef --checkpoint clef-2 --pointer-head clef-pointer-v2-50k.npz --port 8765
+```
+
+`GET /v1/models` now advertises `extraction.head: pointer-v2`. The same
+resident model handles decisions and `POST /v1/clairic` (alias `POST
+/v1/extract`). For example:
+
+```json
+{
+  "state": "The workshop took place on 12 May 2026.",
+  "fields": {"day": {"type": "date", "instructions": "When was the workshop?"}}
+}
+```
+
+Each extraction makes one prefill and reads four query positions per field
+at each full-attention layer. There is no generation loop. The plain v2
+head supports up to 32 named fields of type `text`, `number`, `date` or
+`time`, and at most 32,768 source tokens times fields within the model's
+16,384-token context. Each non-null answer includes the literal interval
+(`span` for text and `source_span` for typed values), measured in Unicode
+code points, with an exclusive end. The head can abstain or point to the
+wrong occurrence of repeated text. It cannot perform arithmetic, resolve
+relative dates or extract from images. Image decisions remain available.
 
 ## Request
 
