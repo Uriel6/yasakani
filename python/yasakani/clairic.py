@@ -714,6 +714,26 @@ def _extract_images_mode(
     return answers, in_tok, out_tok, 1
 
 
+def run_pointer(runner: Any, body: Mapping[str, Any], *, model_id: str) -> Dict[str, Any]:
+    """Use the loaded decision backbone for literal extraction, under gen_lock."""
+    state, parsed, _, _, options = _validate_request(body, model_id=model_id, vision_enabled=False)
+    if set(body) - {"state", "fields", "images", "options", "model"}:
+        raise SystemOneAPIError(400, "Clef supports literal extraction only")
+    if set(options) - {"return_state_text"} or not isinstance(options.get("return_state_text", False), bool):
+        raise SystemOneAPIError(400, "Clef only supports the return_state_text option")
+    if len(state) > 131072 or any(len(spec.get("instructions") or "") > 4096 for _, spec in parsed):
+        raise SystemOneAPIError(400, "Clef source or instructions too long")
+    try:
+        values, count = runner.pointer.extract(runner.engine, runner.tok, state, dict(parsed))
+    except ValueError as exc:
+        raise SystemOneAPIError(400, str(exc)) from exc
+    result = {"model": model_id, "head": runner.pointer.name, "answers": values,
+              "usage": {"input_tokens": count, "output_tokens": 0, "passes": 1}}
+    if options.get("return_state_text"):
+        result["state_text"] = state
+    return result
+
+
 def run_clairic(
     runner: Any,
     body: Mapping[str, Any],
