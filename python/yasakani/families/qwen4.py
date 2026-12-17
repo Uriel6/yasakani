@@ -72,6 +72,12 @@ class _Qwen4OutputStreamAdapter(Qwen4OutputStream):
         )
         self.think_start_at: Optional[int] = None
 
+    @property
+    def generation_phase(self) -> str:
+        if self.in_reasoning:
+            return "reasoning"
+        return "tool_call" if self._in_tool or self._in_raw_tool else "answer"
+
     def reasoning_budget_reached(self, budget: int) -> bool:
         return budget > 0 and self.in_reasoning and self.reasoning_tokens >= budget
 

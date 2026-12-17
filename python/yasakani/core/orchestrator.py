@@ -502,6 +502,10 @@ class TurnOrchestrator:
         tool_req_fallback = False
 
         finish: str = "length"
+        include_generation_details = getattr(params, "include_generation_details", False)
+        generation_phase = None
+        thinking_budget_exhausted = False
+        fallback_limit = None
         cancelled: bool = False
         stage1_produced: int = 0
         stage2_seq: Optional[np.ndarray] = None
@@ -1350,6 +1354,8 @@ class TurnOrchestrator:
                         pending_bridge_action == TokenAction.BUDGET_BRIDGE
                         or (pending_bridge_hit is not None and getattr(pending_bridge_hit, "kind", "") == "budget")
                     ) else "repeat"
+                    if bridge_kind == "budget":
+                        thinking_budget_exhausted = True
                     if pending_bridge_hit is not None and usage.loop_guard is None:
                         h = pending_bridge_hit
                         loop_info = dict(
@@ -1668,6 +1674,9 @@ class TurnOrchestrator:
                         usage.gen_ms += (self.clock() - t_gen0) * 1000.0
                         t_gen0 = None
 
+                    if include_generation_details:
+                        # Flushing can turn an unfinished tool call back into text.
+                        generation_phase = getattr(stream, "generation_phase", None)
                     pipeline.flush()
                     if pipeline.single_tool_stop:
                         finish = "stop"
@@ -1831,6 +1840,7 @@ class TurnOrchestrator:
                             usage.gen_ms += (self.clock() - ts) * 1000.0
                             usage.passes += 1
 
+                    fb_phase = getattr(fb_stream, "generation_phase", None) if include_generation_details else None
                     fb_pipe.flush()
 
                     made_call = fb_pipe.tool_calls > 0
@@ -1859,6 +1869,9 @@ class TurnOrchestrator:
                         )
                         finish = "tool_calls"
                     else:
+                        if finish == "length" and fb_phase == "tool_call" and fb_steps and fb_pipe.gen_len == fb_steps:
+                            generation_phase = fb_phase
+                            fallback_limit = "max_tokens" if rem == max_new - fb_prior_gen else "context_limit"
                         fb_committed_ids = None
                         pipeline.flush_buffered_answer()
                     transition(TurnState.S11_FINALIZE)
@@ -1975,6 +1988,32 @@ class TurnOrchestrator:
                                     content="".join(emitted_content_parts),
                                     tool_calls=emitted_tool_calls,
                                 )
+
+                        if generation_phase and usage.finish == "length" and not cancelled:
+                            # A reasoning guard hit normally bridges into the answer;
+                            # it is not the terminal cause if generation continues.
+                            guard_where = (usage.loop_guard or {}).get("where")
+                            at_ctx_limit = usage.prompt_tokens + usage.completion_tokens >= adapter.max_ctx - ctx_reserve
+                            if fallback_limit:
+                                cause = fallback_limit
+                            elif guard_where == "answer":
+                                cause = "loop_guard"
+                            elif constrained_mode_ran and at_ctx_limit:
+                                # Qwen4 clamps the constrained token budget to the context room.
+                                cause = "context_limit"
+                            elif usage.completion_tokens >= max_new:
+                                cause = "max_tokens"
+                            elif at_ctx_limit:
+                                cause = "context_limit"
+                            elif guard_where == "reasoning" and generation_phase == "reasoning":
+                                cause = "loop_guard"
+                            else:
+                                cause = "unknown"
+                            usage.generation_details = dict(
+                                termination_phase=generation_phase,
+                                termination_cause=cause,
+                                thinking_budget_exhausted=thinking_budget_exhausted,
+                            )
 
                         tel = self.draft_policy.telemetry(usage.completion_tokens, usage.passes)
                         if tel is not None:

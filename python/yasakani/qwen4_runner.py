@@ -1409,6 +1409,7 @@ def _coerce_chat_params(p: Any, *, max_tokens_override: Optional[int] = None) ->
         tool_choice=getattr(p, "tool_choice", None),
         response_format=getattr(p, "response_format", None),
         parallel_tool_calls=bool(getattr(p, "parallel_tool_calls", True)),
+        include_generation_details=getattr(p, "include_generation_details", False) is True,
     )
 
 
