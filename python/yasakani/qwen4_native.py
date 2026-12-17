@@ -958,7 +958,9 @@ class Qwen4Engine:
             # A pre-entry cancellation and a missing frontier both refuse the operation
             # before touching native state. Neither clears a pre-existing failure.
             cancelled_before_entry = rc == STATUS_ERR_CANCELLED and op == "yskn_q4_step_draft"
-            missing_frontier = rc == STATUS_ERR_UNSUPPORTED and op == "yskn_q4_get_logits"
+            missing_frontier = rc == STATUS_ERR_UNSUPPORTED and op in (
+                "yskn_q4_get_logits", "yskn_q4_get_selected_logits", "yskn_q4_get_topk_logits",
+            )
             if not (cancelled_before_entry or missing_frontier):
                 self._doubtful = True
             detail = self.lib.last_error()

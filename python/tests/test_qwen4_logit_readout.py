@@ -113,6 +113,21 @@ class TestQwen4LogitReadout(unittest.TestCase):
         with self.assertRaisesRegex(qnat.Qwen4Error, "closed"):
             self.engine.get_selected_logits([0])
 
+    def test_missing_logits_do_not_discard_a_valid_conversation(self):
+        for read in (self.engine.get_logits, lambda: self.engine.get_selected_logits([0]),
+                     lambda: self.engine.get_topk_logits(1)):
+            with self.subTest(read=read):
+                self.engine.reset()
+                self.engine.prefill([8, 21, 34])
+                self.assertTrue(self.engine.truncate(2))
+                with self.assertRaises(qnat.Qwen4Error) as error:
+                    read()
+                self.assertEqual(error.exception.status, qnat.STATUS_ERR_UNSUPPORTED)
+                self.assertTrue(self.engine.keep_after_disconnect())
+                self.assertEqual(self.engine.fed_ids, (8, 21))
+                self.engine.step(34)
+                self.assert_frontier_consistent()
+
     def test_rollback_restore_reset_and_recovery(self):
         ids = [8, 21, 34]
         prediction = self.engine.prefill(ids)
