@@ -644,6 +644,11 @@ class TurnOrchestrator:
                             )
                             else 0
                         )
+                    if params.min_answer_tokens:
+                        answer_budget = getattr(self.dialect, "answer_aware_budget", None)
+                        if answer_budget is None:
+                            raise RequestError("min_answer_tokens is not supported for this model")
+                        pipe_budget = answer_budget(params, adapter.max_ctx - usage.prompt_tokens, prep.in_reasoning)
                     pipeline = TokenPipeline(
                         stream=stream,
                         emit=emit,

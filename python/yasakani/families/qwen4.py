@@ -18,6 +18,7 @@ from ..core.sampler import SamplingConfig
 from ..core.types import ChatParams, RequestError, StopFilter
 from ..qwen4_native import DRAFT_MODE_NAMES, VISION_OUT_DIM
 from ..qwen4_runner import (
+    answer_aware_budget,
     CONTEXT_MARGIN,
     QWEN4_SAMPLING_DEFAULTS,
     PreparedQwen4,
@@ -347,6 +348,7 @@ class Qwen4Dialect:
     """
 
     arch: str = QWEN4_ARCH
+    answer_aware_budget = staticmethod(answer_aware_budget)
     tool_parse_layer: Literal["text", "token_id"] = "token_id"
     bridge_strategy: Literal["reprefill", "inline_inject", "none"] = "inline_inject"
     required_tool_strategy: Literal["post_fallback", "inline_trie", "none"] = "post_fallback"

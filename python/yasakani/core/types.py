@@ -48,6 +48,7 @@ class ChatParams:
     tool_choice: Optional[str] = None          # "required": a call must be made (tool_choice "required" or a named function)
     response_format: Optional[dict] = None     # OpenAI response_format: {"type": "json_object"} or {"type": "json_schema", ...}
     parallel_tool_calls: bool = True           # False: stop after emitting the first valid tool call
+    min_answer_tokens: int = 0
 
 
 @dataclass

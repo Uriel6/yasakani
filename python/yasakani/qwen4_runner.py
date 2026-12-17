@@ -142,6 +142,7 @@ def configure_server_config(
     """Apply Qwen4 defaults (and optional LOOPthinking metadata) onto a ``yasakani.server.ServerConfig``."""
     cfg.effort_aliases = dict(QWEN4_EFFORT_ALIASES)
     cfg.keep_tool_ids = True
+    cfg.supports_answer_reservation = True
     cfg.sampling_defaults = dict(QWEN4_SAMPLING_DEFAULTS)
     cfg.vision_parts = True
     cfg.vision_problem = (
@@ -1362,6 +1363,31 @@ def _make_qwen4_adapter_and_dialect(engine: Any, formatter: Any, vision: Any):
     return _Qwen4RunnerAdapter(engine, vision=vision, default_eos_ids=dialect.eos_ids), dialect
 
 
+def answer_aware_budget(params: ChatParams, context_room: int, in_reasoning: bool) -> int:
+    reserve = params.min_answer_tokens
+    if type(reserve) is not int or reserve < 0:
+        raise RequestError("min_answer_tokens must be a non-negative integer")
+    # Constrained decoding needs one extra context slot for its logits step.
+    constrained = isinstance(params.response_format, dict) and params.response_format.get("type") in ("json_object", "json_schema")
+    context_room -= int(constrained)
+    if reserve > params.max_tokens:
+        raise RequestError("min_answer_tokens exceeds max_tokens")
+    if reserve > context_room:
+        raise ContextLengthError("min_answer_tokens exceeds the remaining context after the prompt")
+    limit = min(context_room, params.max_tokens)
+    if not in_reasoning:
+        if reserve + 1 > limit:
+            raise RequestError("min_answer_tokens leaves no room for the final EOS")
+        return 0
+    if params.ignore_eos:
+        raise RequestError("min_answer_tokens requires EOS handling when thinking is enabled")
+    # The closing </think> and the final EOS each consume one generation slot.
+    available = limit - reserve - 2
+    if available < 1:
+        raise RequestError("min_answer_tokens leaves no room for thinking and closing tokens")
+    return min(params.thinking_budget, available) if params.thinking_budget > 0 else available
+
+
 def _coerce_chat_params(p: Any, *, max_tokens_override: Optional[int] = None) -> ChatParams:
     if isinstance(p, ChatParams) and max_tokens_override is None:
         return p
@@ -1377,6 +1403,7 @@ def _coerce_chat_params(p: Any, *, max_tokens_override: Optional[int] = None) ->
         ignore_eos=bool(getattr(p, "ignore_eos", False)),
         loop_guard=bool(getattr(p, "loop_guard", True)),
         thinking_budget=int(getattr(p, "thinking_budget", 0) or 0),
+        min_answer_tokens=getattr(p, "min_answer_tokens", 0),
         template_kwargs=dict(getattr(p, "template_kwargs", None) or {}),
         tools=getattr(p, "tools", None),
         tool_choice=getattr(p, "tool_choice", None),
@@ -1606,9 +1633,11 @@ class Qwen4Runner:
     def prepare_checked(self, p: Any) -> PreparedQwen4:
         """``prepare()`` plus context-limit check raising ``ContextLengthError`` on overflow."""
         prepared = self.prepare(p)
-        prompt_ids, _ = prepared  # Strict 2-tuple unpack verified here too!
+        prompt_ids, in_reasoning = prepared
         if len(prompt_ids) >= self.engine.max_ctx - CONTEXT_MARGIN:
             raise context_length_error(len(prompt_ids), self.engine.max_ctx)
+        if getattr(p, "min_answer_tokens", 0):
+            answer_aware_budget(p, self.engine.max_ctx - len(prompt_ids), in_reasoning)
         return prepared
 
     def unload_vision(self) -> None:
