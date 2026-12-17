@@ -700,13 +700,7 @@ class Qwen4ChatEncoder:
                     break
                 segment.text = segment.text.rstrip()
                 if segment.text:
-                    if tool_calls:
-                        # Append "\n\n" onto the final text segment so BPE PAT_STR merges trailing punctuation + "\n\n"
-                        # (e.g. ".\n\n" -> token 382) identically to model generation.
-                        segment.text = segment.text + "\n\n"
                     break
-            if tool_calls and content_block and content_block[-1].allow_special:
-                content_block.append(EncodeSegment("\n\n", False, True, "asst/sep"))
 
         self._sp(segs, THINK_O, "asst/think", trainable=True)
         r_text = self._reasoning_to_text(reasoning)
@@ -716,8 +710,6 @@ class Qwen4ChatEncoder:
 
         if content_block:
             segs.extend(content_block)
-        elif tool_calls:
-            self._dt(segs, "\n", "asst/sep", trainable=True)
         for tc in tool_calls:
             segs.extend(self._tool_call_segments(tc, trainable=True))
 
