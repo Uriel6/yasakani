@@ -653,13 +653,15 @@ class Scheduler:
             self._cond.notify_all()
 
     def _cancel_native(self, ticket: Optional[Ticket] = None) -> None:
-        """Cancel the active request, preserving solo prefill for migration or legacy native libraries."""
+        """Cancel the active request, preserving prefills on legacy libraries and solo migration."""
         active = self._native_ticket
         if active is None or (ticket is not None and active is not ticket):
             return
-        if self._solo is not None and self._solo.ticket is active and not self._solo_toked:
-            safe_prefill_cancel = bool(getattr(self.engine, "supports_prefill_cancel", False))
-            if not safe_prefill_cancel or (not active.cancelled and not self._stop):
+        in_solo_decode = self._solo is not None and self._solo.ticket is active and self._solo_toked
+        if not in_solo_decode:
+            if not getattr(self.engine, "supports_prefill_cancel", False):
+                return
+            if not active.cancelled and not self._stop:
                 return
         self.engine.cancel()
 
@@ -1195,7 +1197,7 @@ class Scheduler:
             with self._carrier_call(t, "generate") as cancel_kwargs:
                 r = self.engine.generate(x.seq, 1, stop_ids=st.stop_ids, **cancel_kwargs)
         except PrefillInterrupted:
-            return self._end(x, "cancelled")
+            return self._end(x, "cancelled", carrier_reset=True)
         t.live_cached_tokens = int(r.cached_tokens)          # type: ignore[attr-defined]
         x.read_result(r, t_call)
         x.passes += r.passes
@@ -1351,13 +1353,13 @@ class Scheduler:
         s.stream, s.held, s.used = x, None, self._tick
         x.slot = s
 
-    def _end(self, x: _Stream, finish: str, view: Optional[_View] = None) -> None:
+    def _end(self, x: _Stream, finish: str, view: Optional[_View] = None, *, carrier_reset: bool = False) -> None:
         """``view``: that of the new request whose read just ended (its first id ended it), when it had waited (:meth:`_park`)."""
         if x.slot is not None:                               # the slot keeps the stream's KV
             s = x.slot
             s.stream, s.used = None, self._tick
             s.held = x.held() if (self.reuse or _is_open(x.owner)) else None
-        elif x.ids:                                          # the carrier holds a sequence with a generated frontier
+        elif x.ids and not carrier_reset:                    # the carrier holds a sequence with a generated frontier
             self._carrier = x.held(visual=self._excl is not None)
             if self._excl is None and any(s.stream is not None for s in self._slots):
                 self._park(view=view)                        # the next pass would drop it
@@ -1401,7 +1403,7 @@ class Scheduler:
                     r = self.engine.generate(prompt, max_new, stop_ids=x.ticket.stage.stop_ids, on_tokens=hook,
                                              frontier=frontier, **cancel_kwargs)
             except PrefillInterrupted:
-                return self._end(x, "cancelled")
+                return self._end(x, "cancelled", carrier_reset=True)
             finally:
                 with self._cond:
                     self._solo = None

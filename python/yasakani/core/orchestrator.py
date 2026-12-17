@@ -1998,8 +1998,8 @@ class TurnOrchestrator:
                                 cause = fallback_limit
                             elif guard_where == "answer":
                                 cause = "loop_guard"
-                            elif constrained_mode_ran and at_ctx_limit:
-                                # Qwen4 clamps the constrained token budget to the context room.
+                            elif want_rf and at_ctx_limit:
+                                # Qwen4 clamps the response_format token budget to the context room.
                                 cause = "context_limit"
                             elif usage.completion_tokens >= max_new:
                                 cause = "max_tokens"

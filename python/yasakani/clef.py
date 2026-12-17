@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Joint decision head for Cloudflare/clef-2 (Apache-2.0).
 
 Adapted from joint_schema_model.py to gather only the lexical rows used by a record.
@@ -27,9 +28,9 @@ def _encode(tok, body, specs, limit, image_tokens=()):
     ids = []
     questions, options, labels = [], [], []
 
-    def append(text):
+    def append(text, *, allow_special=False):
         start = len(ids)
-        ids.extend(tok.tokenize_segment(text, allow_special=True))
+        ids.extend(tok.tokenize_segment(text, allow_special=allow_special))
         if len(ids) > limit:
             raise SystemOneAPIError(400, f"Clef input exceeds {limit} tokens",
                                     "invalid_request_error", "context_length_exceeded")
@@ -37,13 +38,15 @@ def _encode(tok, body, specs, limit, image_tokens=()):
 
     append("<|im_start|>system\nRead the complete state and schema. Decide every field jointly. "
            "Each answer must be exactly one of that field's allowed options.<|im_end|>\n"
-           "<|im_start|>user\nSTATE:\n")
+           "<|im_start|>user\nSTATE:\n", allow_special=True)
     append(_render(body["state"]))
     for count in image_tokens:
         ids.extend([VISION_START_ID, *([IMAGE_PAD_ID] * count), VISION_END_ID])
     append("\n\nSCHEMA FIELDS:\n")
     for index, (qid, spec) in enumerate(specs, 1):
-        append(f"\nFIELD {index}\nID: {qid}\nTYPE: {spec.kind}\nINSTRUCTION: ")
+        append(f"\nFIELD {index}\nID: ")
+        append(str(qid))
+        append(f"\nTYPE: {spec.kind}\nINSTRUCTION: ")
         questions.append(append(_render(spec.instructions)))
         append("\nALLOWED OPTIONS:\n")
         pairs = list(zip(spec.labels, spec.descriptions))
@@ -64,7 +67,7 @@ def _encode(tok, body, specs, limit, image_tokens=()):
             options.append(append(_render(item)))
             append("\n")
         append("END FIELD\n")
-    append("\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:")
+    append("\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:", allow_special=True)
     return ids, questions, options, labels
 
 

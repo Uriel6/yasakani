@@ -80,8 +80,7 @@ def _write_head(directory, mutate=None, name="head.npz"):
 
 @_REQUIRES_REGEX
 class HeadValidationTests(unittest.TestCase):
-    def __init__(self, methodName="runTest"):
-        super().__init__(methodName)
+    def setUp(self):
         self.tmp: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 

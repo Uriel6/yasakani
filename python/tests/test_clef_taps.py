@@ -7,9 +7,18 @@ from types import SimpleNamespace
 import numpy as np
 
 
+def _has_clef_taps_deps() -> bool:
+    if importlib.util.find_spec("torch") is None:
+        return False
+    try:
+        return importlib.util.find_spec("transformers.models.qwen4_moe.modeling_qwen4_moe") is not None
+    except ModuleNotFoundError:
+        return False
+
+
 @unittest.skipUnless(
-    all(importlib.util.find_spec(p) for p in ("torch", "transformers")),
-    "requires clef-full",
+    _has_clef_taps_deps(),
+    "requires clef-full (torch and transformers with qwen4_moe)",
 )
 class TestClefTaps(unittest.TestCase):
     def test_grouped_scores_and_hook_cleanup(self):

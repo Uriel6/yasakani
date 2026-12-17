@@ -1639,6 +1639,61 @@ class TurnOrchestratorTokenStepTests(unittest.TestCase):
                 finally:
                     conn.close()
 
+    def test_qwen4_response_format_thinking_context_limit_cause(self):
+        fmt = _FakeQwen4Formatter()
+        tok_a = fmt.tok.str_to_id["a"]
+        # prompt has 3 tokens ("<|im_start|>", "hi", "<think>"); max_ctx=80 leaves ctx_room=76 (80 - 1 - 3).
+        # Qwen4Runner clamps max_tokens=100 down to ctx_room=76 for response_format; thinking exhausts all 76
+        # tokens before entering S6_CONSTRAINED, so termination_cause must be "context_limit", not "max_tokens".
+        eng = _FakeQwen4Engine(fmt, script=[tok_a] * 100, supports_draft=False, max_ctx=80)
+        runner = Qwen4Runner(eng, fmt)
+        p = ChatParams(
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=100,
+            temperature=0.0,
+            loop_guard=False,
+            response_format={"type": "json_object"},
+            include_generation_details=True,
+        )
+        usage = runner.run(p, lambda *_: None)
+        self.assertEqual(usage.finish, "length")
+        self.assertEqual(
+            usage.generation_details,
+            dict(
+                termination_phase="reasoning",
+                termination_cause="context_limit",
+                thinking_budget_exhausted=False,
+            ),
+        )
+
+    def test_qwen4_min_answer_tokens_and_generation_details_combined(self):
+        fmt = _FakeQwen4Formatter()
+        tok_a = fmt.tok.str_to_id["a"]
+        eng = _FakeQwen4Engine(fmt, script=[tok_a] * 32, supports_draft=False, max_ctx=4096)
+        runner = Qwen4Runner(eng, fmt)
+        # thinking_budget=0 + min_answer_tokens=6 + max_tokens=10 caps thinking to 2 tokens (10 - 6 - 2),
+        # bridges via </think> into answer, then exhausts max_tokens in answer phase.
+        p = ChatParams(
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=10,
+            temperature=0.0,
+            loop_guard=False,
+            thinking_budget=0,
+            min_answer_tokens=6,
+            include_generation_details=True,
+        )
+        usage = runner.run(p, lambda *_: None)
+        self.assertEqual(usage.finish, "length")
+        self.assertEqual(usage.reasoning_tokens, 2)
+        self.assertEqual(
+            usage.generation_details,
+            dict(
+                termination_phase="answer",
+                termination_cause="max_tokens",
+                thinking_budget_exhausted=True,
+            ),
+        )
+
     def test_qwen4_rollback_exact_truncate_and_single_tool_stop(self) -> None:
         fmt = _FakeQwen4Formatter()
         dialect = Qwen4Dialect(fmt)

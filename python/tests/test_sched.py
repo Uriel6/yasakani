@@ -2072,6 +2072,114 @@ class PrefillCancellationTests(unittest.TestCase):
                 with self.assertRaisesRegex(YasakaniError, "failed earlier"):
                     sched.submit(Stage([31], 12))
 
+    def test_legacy_library_does_not_cancel_during_admission_or_logits_prefill(self):
+        class LegacyStrictEngine(_FakeSlotEngine):
+            supports_prefill_cancel = False
+
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.in_prefill = False
+                self.bad_cancels = 0
+
+            def cancel(self) -> None:
+                if self.in_prefill:
+                    self.bad_cancels += 1
+                    raise YasakaniError("legacy prefill cancel abort")
+                super().cancel()
+
+            def generate(self, prompt, max_new, *, stop_ids=None, on_tokens=None, spec=None, poll_s=0.001, frontier=False):
+                self.in_prefill = True
+                try:
+                    if self._generate_prefill_hook is not None:
+                        self._generate_prefill_hook(prompt)
+                finally:
+                    self.in_prefill = False
+                return super().generate(prompt, max_new, stop_ids=stop_ids, on_tokens=on_tokens,
+                                        spec=spec, poll_s=poll_s, frontier=frontier)
+
+            def prefill_logits(self, ids, *, reset: bool = True):
+                self.in_prefill = True
+                try:
+                    if self._prefill_hook is not None:
+                        self._prefill_hook(ids, reset)
+                finally:
+                    self.in_prefill = False
+                return super().prefill_logits(ids, reset=reset)
+
+        # Case 1: cancel during 1-token admission prefill while slot 0 is occupied
+        first_reached, first_release, first_wait = self.gate()
+        second_reached, second_release, second_wait = self.gate()
+        a = Stage([11, 12], 20, None, GREEDY)
+        b = Stage([21, 22], 12, None, GREEDY)
+        c = Stage([31, 32], 12, None, GREEDY)
+        waits = {11: first_wait, 21: second_wait}
+        eng = LegacyStrictEngine(pass_delay_s=0, generate_prefill_hook=lambda ids: waits[ids[0]]() if ids[0] in waits else None)
+        sched = Scheduler(eng, 2, back_to_one=False)
+        self.addCleanup(sched.close)
+        self.addCleanup(first_release.set)
+        self.addCleanup(second_release.set)
+        first = sched.submit(a)
+        self.assertTrue(first_reached.wait(5))
+        second = sched.submit(b)
+        first_release.set()
+        self.assertTrue(second_reached.wait(5))
+        second.cancel()
+        second_release.set()
+        r2 = drain(second, timeout=5)
+        self.assertEqual(r2.finish, "cancelled")
+        self.assertEqual(eng.bad_cancels, 0)
+        self.assert_completed(sched, first, a)
+        self.assert_completed(sched, sched.submit(c), c)
+
+        # Case 2: cancel during logits_prefill on legacy library
+        lg_reached, lg_release, lg_wait = self.gate()
+        eng2 = LegacyStrictEngine(pass_delay_s=0, prefill_hook=lambda ids, reset: lg_wait())
+        sched2 = Scheduler(eng2, 2, back_to_one=False)
+        self.addCleanup(sched2.close)
+        self.addCleanup(lg_release.set)
+        owner = ScheduledEngine(sched2)
+        t_lg = sched2.submit(Stage([41, 42], 0, affinity=owner, kind="logits_prefill", reset=True))
+        self.assertTrue(lg_reached.wait(5))
+        t_lg.cancel()
+        lg_release.set()
+        with self.assertRaisesRegex(YasakaniError, "^request cancelled$"):
+            drain(t_lg, timeout=5)
+        self.assertEqual(eng2.bad_cancels, 0)
+        self.assertIsNone(sched2.error)
+        self.assert_completed(sched2, sched2.submit(c), c)
+
+    def test_frontier_prefill_interrupted_does_not_register_stale_carrier(self):
+        back_reached, back_release, back_wait = self.gate()
+
+        class FrontierInterruptEngine(_FakeSlotEngine):
+            def generate(self, prompt, max_new, *, stop_ids=None, on_tokens=None, spec=None, poll_s=0.001,
+                         frontier=False, cancel_requested=None):
+                if frontier:
+                    self._cancelled = bool(cancel_requested and cancel_requested())
+                    back_wait()
+                    self._check_prefill_cancel()
+                return super().generate(prompt, max_new, stop_ids=stop_ids, on_tokens=on_tokens,
+                                        spec=spec, poll_s=poll_s, frontier=frontier, cancel_requested=cancel_requested)
+
+        eng = FrontierInterruptEngine(pass_delay_s=0.001)
+        sched = Scheduler(eng, 2, back_to_one=True)
+        self.addCleanup(sched.close)
+        self.addCleanup(back_release.set)
+        a = Stage([11, 12], 30, None, GREEDY)
+        b = Stage([21, 22], 3, None, GREEDY)
+        c = Stage([31, 32], 8, None, GREEDY)
+        first = sched.submit(a)
+        second = sched.submit(b)
+        self.assert_completed(sched, second, b)
+        self.assertTrue(back_reached.wait(5))
+        first.cancel()
+        back_release.set()
+        res_first = drain(first, timeout=5)
+        self.assertEqual(res_first.finish, "cancelled")
+        self.assertGreater(len(res_first.ids), 0)
+        self.assertIsNone(sched._carrier, "interrupted frontier prefill must not register a wiped carrier")
+        self.assert_completed(sched, sched.submit(c), c)
+
 
 class SlotProtocolAndExclusiveLogitsTests(unittest.TestCase):
     """Cross-platform tests for SlotEngineProtocol decoupling and re-entrant exclusive carrier logits."""
