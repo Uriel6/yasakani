@@ -948,9 +948,11 @@ class Qwen4Engine:
 
     def _check(self, rc: int, op: str, *, recover: bool = False) -> None:
         if rc != STATUS_OK:
-            # A failed native call leaves a state that keep_after_disconnect will not keep.  The exception: step_draft refused
-            # because the cancel flag was already set (qwen4_capi.cpp checks it before the round and changes nothing).
-            if not (rc == STATUS_ERR_CANCELLED and op == "yskn_q4_step_draft"):
+            # A pre-entry cancellation and a missing frontier both refuse the operation
+            # before touching native state. Neither clears a pre-existing failure.
+            cancelled_before_entry = rc == STATUS_ERR_CANCELLED and op == "yskn_q4_step_draft"
+            missing_frontier = rc == STATUS_ERR_UNSUPPORTED and op == "yskn_q4_get_logits"
+            if not (cancelled_before_entry or missing_frontier):
                 self._doubtful = True
             detail = self.lib.last_error()
             msg = f"{op} failed (code {rc})" + (f": {detail}" if detail else "")
@@ -1675,7 +1677,7 @@ class Qwen4Engine:
         """After a request whose client went away: True when the conversation held now can stay in the engine for the next
         request (which then continues it, rolls it back or saves it like any other), False when the caller must reset.
 
-        It stays only when it is text, no native call failed since the last reset or restore (``_doubtful``), the native
+        It stays only when it is text, no call left state in doubt since the last reset or restore (``_doubtful``), the native
         position equals the tokens read (``_fed_ids``) and ``yskn_q4_truncate`` to the current position succeeds: that call
         clears the native cancel flag without changing the state, and the position is read again after it.  Every native call
         that changes the state either completes (and ``_fed_ids`` follows it) or fails (``_doubtful``, and usually

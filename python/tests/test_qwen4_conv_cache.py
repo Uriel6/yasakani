@@ -212,6 +212,15 @@ class TestQwen4EngineState(unittest.TestCase):
             self.assertLogitsUnavailable(eng)
             self.assertEqual(int(np.argmax(eng.prefill_logits(B))), _alone(B))
 
+    def test_unavailable_read_preserves_disconnect_retention(self):
+        with _engine(StateMockDll()) as eng:
+            eng.prefill(A)
+            self.assertTrue(eng.truncate(len(A) - 1))
+            self.assertLogitsUnavailable(eng)
+            self.assertTrue(eng.keep_after_disconnect())
+            self.assertEqual(eng.fed_ids, tuple(A[:-1]))
+            self.assertEqual(eng.step(A[-1]), _alone(A))
+
     def test_state_saved_after_truncate_restores_unavailable_logits(self):
         with _engine(StateMockDll()) as eng:
             eng.prefill(A)
