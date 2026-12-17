@@ -183,13 +183,13 @@ them yourself and pass `--loop-adapter PATH` (or place them in `<model-dir>/loop
 
 ### Optional: Clef-2 decision and pointer-v2 extraction heads (since 0.7.6)
 
-Needed only if you serve `Cloudflare/clef-2` via `yasakani serve --clef-dir` / `--clef-pointer` (see `docs/CLEF.md`, contributed via PR #96). None of these checkpoints, head weights, or Python packages is redistributed in YASAKANI; you install or download them yourself.
+Needed only if you serve `Cloudflare/clef-2` via `yasakani serve-clef --checkpoint` / `--pointer-head` (see `docs/CLEF.md`, contributed via PR #96). None of these checkpoints, head weights, or Python packages is redistributed in YASAKANI; you install or download them yourself.
 
 | What | Why | License |
 |---|---|---|
 | `Cloudflare/clef-2` (<https://huggingface.co/Cloudflare/clef-2>) | `python/yasakani/clef.py` adapts the published `joint_schema_model.py` joint decision head architecture; no checkpoint weights or checkpoint Python files are redistributed | Apache-2.0 |
 | Splash Clef pointer (`audreyt/clef-2-pointer`, `server/clef_pointer.py` and `server/clef_joint.py`) | `python/yasakani/clef_pointer.py` adapts the pointer-v2 extractive span readout in NumPy; no `.npz` head weights are redistributed | Apache-2.0 |
-| Optional `yasakani[clef-full]` extra (`torch`, `safetensors`, `transformers`, `accelerate`, `Pillow`, `regex`) | required only when running `--clef-dir` (or `regex` alone for `--clef-pointer`) | BSD-3-Clause (`torch`), Apache-2.0 (`safetensors`, `transformers`, `accelerate`, `regex`), MIT-CMU (`Pillow`) |
+| Optional `yasakani[clef-full]` extra (`torch`, `safetensors`, `transformers`, `accelerate`, `Pillow`, `regex`) | required only when running `serve-clef --checkpoint` (or `regex` alone for `--pointer-head`) | BSD-3-Clause (`torch`), Apache-2.0 (`safetensors`, `transformers`, `accelerate`, `regex`), MIT-CMU (`Pillow`) |
 
 ## Published work this builds on (no code taken from it unless listed above)
 
