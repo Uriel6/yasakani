@@ -653,12 +653,14 @@ class Scheduler:
             self._cond.notify_all()
 
     def _cancel_native(self, ticket: Optional[Ticket] = None) -> None:
-        """Cancel the active request unless it is still in the solo prefill before its first token."""
+        """Cancel the active request, preserving solo prefill for migration or legacy native libraries."""
         active = self._native_ticket
         if active is None or (ticket is not None and active is not ticket):
             return
         if self._solo is not None and self._solo.ticket is active and not self._solo_toked:
-            return
+            safe_prefill_cancel = bool(getattr(self.engine, "supports_prefill_cancel", False))
+            if not safe_prefill_cancel or (not active.cancelled and not self._stop):
+                return
         self.engine.cancel()
 
     @contextmanager

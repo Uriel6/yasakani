@@ -1208,6 +1208,7 @@ class SchedTests(unittest.TestCase):
             s.submit(Stage([1], 5))
 
     def test_disconnect_before_native_entry(self):
+        self.assertTrue(self.e.supports_prefill_cancel)
         s = self.sched(2)
         first = Stage([11, 12], 8, None, GREEDY)
         following = Stage([21, 22], 8, None, GREEDY)
@@ -1276,6 +1277,7 @@ class SchedTests(unittest.TestCase):
         stub = support.Stub("legacy_cancel")
         with support.open_engine(Path(self.tmp.name), stub, name="legacy", max_ctx=self.MAX_CTX) as engine:
             self.assertNotIn("yskn_prepare_cancel", engine.lib.fn)
+            self.assertFalse(engine.supports_prefill_cancel)
             prefill = mock.Mock(wraps=engine._f["yskn_prefill"])
             with mock.patch.dict(engine._f, {"yskn_prefill": prefill}):
                 with self.assertRaises(PrefillInterrupted):
@@ -1627,6 +1629,8 @@ class VisualCancellationTests(unittest.TestCase):
 class _FakeSlotEngine:
     """Deterministic CPU-only SlotEngineProtocol implementation (runs on Windows and Linux)."""
 
+    supports_prefill_cancel = True
+
     def __init__(self, *, max_ctx: int = 4096, default_stop_ids=(77,), context_margin: int = 16,
                  read_speed_profile=None, full_sampling: bool = True, pass_delay_s: float = 0.002,
                  prefill_hook=None, step_hook=None, step_error_at: int = 0,
@@ -1833,6 +1837,8 @@ class _FakeSlotEngine:
 class _PrefillSpyEngine(_FakeSlotEngine):
     """A _FakeSlotEngine that widens the carrier's prefill and counts the engine.cancel() calls that land inside it."""
 
+    supports_prefill_cancel = False
+
     def __init__(self, prefill_delay_s: float = 0.3, **kw):
         super().__init__(**kw)
         self.prefill_started = threading.Event()
@@ -1896,6 +1902,19 @@ class SoloPrefillCancelTests(unittest.TestCase):
         self.assertEqual(eng.cancel_during_prefill, 0, "engine.cancel() fired inside the solo request's prefill")
         self.assertIn("res", r1)
         self.assertIn("res", r2)
+
+    def test_disconnect_on_legacy_library_waits_until_first_token(self):
+        eng = _PrefillSpyEngine()
+        s = Scheduler(eng, 2, drafter=False)
+        self.addCleanup(s.close)
+        ticket = s.submit(Stage([101, 102, 103], 8, None, GREEDY))
+        wait_for(lambda: eng.prefill_started.is_set(), what="the request to enter its prefill")
+        ticket.cancel()
+        result = drain(ticket, timeout=5)
+        self.assertEqual(result.finish, "cancelled")
+        self.assertEqual(len(result.ids), 1)
+        self.assertEqual(eng.cancel_during_prefill, 0)
+        self.assertIsNone(s.error)
 
 class PrefillCancellationTests(unittest.TestCase):
     def gate(self):
@@ -1996,7 +2015,7 @@ class PrefillCancellationTests(unittest.TestCase):
                 expected = self.serial(a)
                 self.assertEqual(first.q.get(timeout=5), ("ids", expected[:1]))
                 second = sched.submit(b)
-                self.assertEqual(engine.cancel_calls, 0)
+                self.assertEqual(engine.cancel_calls, 1, "the post-prefill migration should request a boundary cancellation")
                 if disconnect:
                     first.cancel()
                 release.set()

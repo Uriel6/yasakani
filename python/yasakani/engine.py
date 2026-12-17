@@ -981,6 +981,11 @@ class Engine:
     def supports_logits(self) -> bool:
         return "yskn_prefill" in self._f and "yskn_logits" in self._f
 
+    @property
+    def supports_prefill_cancel(self) -> bool:
+        """Whether this native library can reset an in-flight prefill and report a request-local interruption."""
+        return "yskn_prepare_cancel" in self._f and "yskn_cancel" in self._f
+
     def prefill_logits(self, ids: Sequence[int], *, reset: bool = True,
                        cancel_requested: Optional[Callable[[], bool]] = None) -> np.ndarray:
         """Prefill ``ids`` (optionally resetting state first) and return next-token float32 logits."""
