@@ -3537,7 +3537,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   int ple_ready_off = -1, ple_ready_T = 0;
   int32_t ple_ready_ctx2 = 0, ple_ready_ctx1 = 0;
   auto ple_chunk_T = [&](int chunk_pos, int chunk_off) {
-    const int chunk_cap = (chunk_pos + kTmax > 2051) ? idx_chunk_cap : kTmax;
+    const int chunk_cap = q4_qsa_is_sparse(chunk_pos + kTmax - 1) ? idx_chunk_cap : kTmax;
     return std::min(std::min(chunk_cap, loop_chunk_cap), N - chunk_off);
   };
   auto prepare_ple = [&](int chunk_off, int chunk_T) {
