@@ -317,6 +317,10 @@ if(YSKN_WITH_QWEN4)
     message(STATUS "YSKN_WITH_QWEN4: NVIDIA CUDA ${CUDAToolkit_VERSION} build (archs=${YSKN_Q4_CUDA_ARCHITECTURES})")
     add_executable(test_q4_argmax EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_argmax.cpp)
     target_link_libraries(test_q4_argmax PRIVATE q4_core)
+
+    add_executable(test_q4_gdn_concurrent_scratch EXCLUDE_FROM_ALL
+      src/qwen4/tests/test_q4_gdn_concurrent_scratch.cpp)
+    target_link_libraries(test_q4_gdn_concurrent_scratch PRIVATE q4_core)
   endif()
 
   add_library(yskn_qwen4 SHARED src/qwen4/qwen4_capi.cpp $<TARGET_OBJECTS:q4_core>)
