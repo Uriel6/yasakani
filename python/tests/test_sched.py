@@ -100,7 +100,7 @@ class SchedTests(unittest.TestCase):
         self.ref.set_sampling(s)
         return self.ref.generate(prompt, max_new, stop_ids=stops)
 
-    def run_jobs(self, sched, jobs, timeout=60):
+    def run_jobs(self, sched, jobs, timeout=60, *, cancel_in_slot=False):
         """Each job on its own thread through a ScheduledEngine (as a server's request threads)."""
         def work(j):
             if j.after is not None:
@@ -116,6 +116,9 @@ class SchedTests(unittest.TestCase):
                     j.seen = len(ids)
                     j.progress.notify_all()
                 if j.cancel_at is not None and len(ids) >= j.cancel_at:
+                    if cancel_in_slot:
+                        # Token count alone does not establish that the other clients have arrived.
+                        wait_for(lambda: self.rows(sched.trace), what="the first multi-slot pass")
                     se.cancel()
             try:
                 j.result = se.generate(j.prompt, j.max_new, stop_ids=j.stops, on_tokens=on_tokens)
@@ -309,10 +312,10 @@ class SchedTests(unittest.TestCase):
         touched.  (Cancelled while waiting: test_queue_full.)"""
         self.model(eos_every=0)
         self.stub.delay_us(400)
-        s = self.sched(2)
-        jobs = [Job([1, 2, 3], 300, GREEDY, cancel_at=20), Job([4, 5], 120, MIXED[1], after=(0, 3)),
+        s = self.sched(2, trace=[])
+        jobs = [Job([1, 2, 3], 1500, GREEDY, cancel_at=20), Job([4, 5], 120, MIXED[1], after=(0, 3)),
                 Job([6, 7, 8], 60, MIXED[3], after=(0, 3))]
-        self.run_jobs(s, jobs)
+        self.run_jobs(s, jobs, cancel_in_slot=True)
         self.check_same(jobs)
         self.assertEqual(jobs[0].result.finish, "cancelled")
         self.assertGreaterEqual(len(jobs[0].result.ids), 20)
