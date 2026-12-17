@@ -37,6 +37,22 @@ class Qwen4Issue95Tests(unittest.TestCase):
                 assistant = rendered[rendered.index("<|im_start|>assistant\n"):]
                 self.assertEqual(assistant, "<|im_start|>assistant\n<think>" + (reasoning or "") + "</think>" + content + suffix)
 
+    def test_history_boundary_for_split_text_and_final_media(self):
+        encoder = Qwen4ChatEncoder(None)
+        call = {"name": "read", "arguments": {"path": "main.py"}}
+        vision = "<|vision_start|><|image_pad|><|vision_end|>"
+        for content, expected in (
+            (["Text.", "\n\n"], "Text."),
+            (["Text.", {"type": "image"}], "Text." + vision),
+            (" \t\n", ""),
+        ):
+            with self.subTest(content=content):
+                result = encoder.render_string([
+                    {"role": "assistant", "content": content, "tool_calls": [call, call]},
+                ])
+                self.assertIn("</think>" + expected + "<tool_call>\n", result)
+                self.assertIn("</tool_call><tool_call>\n", result)
+
     def test_generated_tool_call_parsers_accept_newline_variants(self):
         tok = _ByteTokenizer()
         tools = [{"type": "function", "function": {"name": "read", "parameters": {
