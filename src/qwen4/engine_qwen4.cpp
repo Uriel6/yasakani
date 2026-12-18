@@ -572,7 +572,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
 
   // GDN WY chunk64 prefill requires 85 KiB dynamic SMEM (Stage 1) + sm_80+ TF32 MMA on CUDA,
   // or 44 KiB LDS (kQ4GdnChunk64S1Smem) + native gfx12 FP16 WMMA on RDNA 4 (YSKN_HIP_RDNA4).
-  // Automatically select the 0-SMEM FP32-exact safe path on other AMD/AMD-SIM (64 KiB LDS) and V100/SM70-SIM.
+  // Other AMD and V100 paths can use the smaller portable WY workspace.
 #if defined(YSKN_HIP_RDNA4)
   use_gdn_chunk64_ = (!sim_amd_ && !is_sm70_mode_ && max_smem_per_block_ >= kQ4GdnChunk64S1Smem);
 #else
@@ -1197,9 +1197,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
 #endif
   if (use_gdn_chunk64_) {
 #if defined(YSKN_HIP_RDNA4)
-    gdn_wy_ = q4_gdn_chunk_create(16);
+    gdn_wy_ = q4_gdn_chunk_create(16, st_);
 #else
-    gdn_wy_ = q4_gdn_chunk_create(8);
+    gdn_wy_ = q4_gdn_chunk_create(8, st_);
 #endif
   }
   if (moe_is_lnord_) {
@@ -1221,6 +1221,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   ck(cudaStreamSynchronize(nullptr), "init legacy stream sync");
 
   reset();
+  if (!use_gdn_chunk64_ && max_ctx_ >= 64) {
+    gdn_wy_ = q4_gdn_chunk_try_create_fallback(st_);
+  }
   vram_trace_phase("ready", vram_bytes());
   const char* head_s = lm_head_.dtype == DT_LNORD_K8 ? "LNORD-K8"
                        : (lm_head_.dtype == DT_NVFP4 ? "NVFP4"
@@ -1246,7 +1249,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
               backend_tag_.c_str(),
               max_smem_per_block_ / 1024u,
               graph_allowed_ ? "ON" : "OFF(safe)",
-              use_gdn_chunk64_ ? "ON" : "OFF(safe)",
+              use_gdn_chunk64_ ? "ON" : (gdn_wy_ ? "ON(portable)" : "OFF(safe)"),
               double(vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
               double(host_ple_bytes_) / (1024.0 * 1024.0 * 1024.0),
               ple_s,
@@ -1464,6 +1467,12 @@ void EngineQwen4::destroy_graph() {
   }
 }
 
+Q4QsaRingSnapshot EngineQwen4::qsa_ring_snapshot(size_t qsa_idx) const {
+  const size_t row_offset = qsa_idx * kVerMaxT;
+  const size_t kv_offset = row_offset * 2 * 256;
+  return {d_ver_rtag_snap_ + row_offset, d_ver_rk8_snap_ + kv_offset, d_ver_rv8_snap_ + kv_offset};
+}
+
 void EngineQwen4::ensure_verify_buffers() {
   if (verify_bufs_ready_) return;
   if (lm_head_.dtype != DT_NVFP4 && lm_head_.dtype != DT_Q8_32 && lm_head_.dtype != DT_LNORD_K8) {
@@ -1490,9 +1499,7 @@ void EngineQwen4::ensure_verify_buffers() {
                            float* idx_tail_k, int32_t* idx_tail_pos0, int32_t* idx_tail_len) {
     Q4QsaVerifyMeta& m = h_metas[q];
     m.rotg4 = rotg4;
-    m.snap_rtag8 = d_ver_rtag_snap_ + q * size_t(kVerMaxT);
-    m.snap_rk8 = d_ver_rk8_snap_ + q * size_t(kVerMaxT) * 2 * 256;
-    m.snap_rv8 = d_ver_rv8_snap_ + q * size_t(kVerMaxT) * 2 * 256;
+    m.ring_snapshot = qsa_ring_snapshot(q);
     m.idx_tail_k = idx_tail_k;
     m.idx_tail_pos0 = idx_tail_pos0;
     m.idx_tail_len = idx_tail_len;
@@ -2508,13 +2515,14 @@ void EngineQwen4::run_decoder_layer(
       launch_q4_gdn_conv_l2_ab(d_qkvz_, d_ab_, lw.gdn_conv1d, gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias,
                                q_dst, k_dst, v_dst, b_dst, g_dst, T, st_, /*write_state=*/false, qkvz8_dst);
       launch_q4_gdn_state(q_dst, k_dst, v_dst, b_dst, g_dst, gdn_S, d_gcore_, T, st_, /*write_state=*/false);
-    } else if (T >= 64 && use_gdn_chunk64_ && gdn_wy_ != nullptr) {
-      if (is_amd_mode_ || is_sm70_mode_) {
+    } else if (T >= 64 && gdn_wy_ != nullptr) {
+      if (use_gdn_chunk64_ && (is_amd_mode_ || is_sm70_mode_)) {
         validate_dynamic_smem(kQ4GdnChunk64S1Smem, "forward_tokens::launch_q4_gdn_prefill_chunk64");
       }
       launch_q4_gdn_prefill_chunk64(
           d_qkvz_, d_ab_, lw.gdn_conv1d, gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias,
-          d_gq_, d_gk_, d_gv_, d_gz_, d_gbeta_, d_gg_, gdn_S, d_gcore_, T, gdn_wy_, st_);
+          d_gq_, d_gk_, d_gv_, use_gdn_chunk64_ ? d_gz_ : nullptr, d_gbeta_, d_gg_,
+          gdn_S, d_gcore_, T, *gdn_wy_);
     } else {
       launch_q4_gdn_conv_l2_ab(d_qkvz_, d_ab_, lw.gdn_conv1d, gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias,
                                d_gq_, d_gk_, d_gv_, d_gbeta_, d_gg_, T, st_, /*write_state=*/true);
@@ -2652,6 +2660,8 @@ void EngineQwen4::run_decoder_layer(
       if (pf_prof) g_pf_prof.mark_b(st_);
     }
     if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_ATTN, st_);
+    const Q4QsaRingSnapshot ring_snapshot =
+        verify_m8 && rotg4.enabled ? qsa_ring_snapshot(qsa_idx) : Q4QsaRingSnapshot{};
 #if defined(YSKN_HIP_RDNA4)
     const int ctx_end = pos_ + T;
     uint16_t* qsa_k_scr = nullptr;
@@ -2720,7 +2730,7 @@ void EngineQwen4::run_decoder_layer(
                        sparse_now ? d_sel_idx_ : nullptr, d_pos0_, T, max_ctx_,
                        d_qsa_pm_, d_qsa_pl_, d_qsa_po_, d_qsa_out_,
                        (T >= 512 && lw.qsa_o.dtype != DT_NVFP4) ? nullptr : d_qsa_out_h_, st_,
-                       qsa_k_scr, qsa_v_scr, qsa_predec_len, qsa_mask_scr, verify_m8);
+                       qsa_k_scr, qsa_v_scr, qsa_predec_len, qsa_mask_scr, verify_m8, ring_snapshot);
 #else
     const bool use_qsa_predec = (T >= 16 && rotg4.enabled && (pos_ + T) <= 16384);
     launch_q4_qsa_attn(d_qsa_q_, d_qsa_gate_, k_bf16, v_bf16, rotg4,
@@ -2728,7 +2738,7 @@ void EngineQwen4::run_decoder_layer(
                        d_qsa_pm_, d_qsa_pl_, d_qsa_po_, d_qsa_out_, d_qsa_out_h_, st_,
                        use_qsa_predec ? reinterpret_cast<uint16_t*>(d_qkvz_) : nullptr,
                        use_qsa_predec ? reinterpret_cast<uint16_t*>(d_qsa_po_) : nullptr,
-                       use_qsa_predec ? (pos_ + T) : 0);
+                       use_qsa_predec ? (pos_ + T) : 0, nullptr, false, ring_snapshot);
 #endif
     if (pf_prof) g_pf_prof.mark_b(st_);
     if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_O_HC, st_);
@@ -5409,8 +5419,9 @@ void EngineQwen4::profile_verify_m8(int iters) {
       }
       if (p_qsa) mark_b();
       if (p_qsa) mark_a(C_L7_QSA_PREP);
-      float* idx_k_s = d_ver_idx_k_snap_ + size_t(lw.qsa_idx) * 8 * 128;
-      int32_t* idx_m_s = d_ver_idx_m_snap_ + size_t(lw.qsa_idx) * 8 * 2;
+      const size_t row_offset = size_t(lw.qsa_idx) * kVerMaxT;
+      float* idx_k_s = d_ver_idx_k_snap_ + row_offset * 128;
+      int32_t* idx_m_s = d_ver_idx_m_snap_ + row_offset * 2;
       launch_q4_qsa_prep(
           d_qsa_in_, lw.qsa_q_norm, lw.qsa_k_norm, lw.qsa_iq_norm, lw.qsa_ik_norm,
           d_pos0_, T, max_ctx_, rope_theta_, eps_,
@@ -5426,7 +5437,9 @@ void EngineQwen4::profile_verify_m8(int iters) {
       }
       launch_q4_qsa_attn(d_qsa_q_, d_qsa_gate_, lw.k_bf16, lw.v_bf16, lw.rotg4,
                          sparse_now ? d_sel_idx_ : nullptr, d_pos0_, T, max_ctx_,
-                         d_qsa_pm_, d_qsa_pl_, d_qsa_po_, d_qsa_out_, d_qsa_out_h_, st_);
+                         d_qsa_pm_, d_qsa_pl_, d_qsa_po_, d_qsa_out_, d_qsa_out_h_, st_,
+                         nullptr, nullptr, 0, nullptr, false,
+                         lw.rotg4.enabled ? qsa_ring_snapshot(lw.qsa_idx) : Q4QsaRingSnapshot{});
       if (p_qsa) mark_b();
       if (p_qsa) mark_a(C_L7_QSA_O_HC);
       run_out_hc_combine(lw.qsa_o, d_qsa_out_, d_qsa_out_h_, attn_hc_desc, T, false, false, i);

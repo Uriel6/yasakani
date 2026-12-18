@@ -260,6 +260,7 @@ class ServerConfig:
         self.prefix_cache_mb = max(0, int(prefix_cache_mb))
         self.default_seed = None if default_seed is None else int(default_seed)
         self.steer_specs: Tuple[str, ...] = tuple(str(x) for x in (steer_specs or ()))
+        self.decisions_only = False
         if default_thinking_budget is None:               # no command-line option yet: the starter of the harness sets the variable
             try:
                 default_thinking_budget = int(os.environ.get("YASAKANI_THINKING_BUDGET") or 0)
@@ -401,8 +402,17 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False, *,
     if tb is None:
         tb = kw_tb
     thinking_budget = cfg.default_thinking_budget if tb is None else _num({"thinking_budget": tb}, "thinking_budget", 0, 0, None, int)
+    reserve = body.get("min_answer_tokens")
+    if reserve is None:
+        reserve = 0
+    if type(reserve) is not int or reserve < 0:
+        raise RequestError("min_answer_tokens must be a non-negative integer")
+    if reserve and not getattr(cfg, "supports_answer_reservation", False):
+        raise RequestError("min_answer_tokens is only supported for Qwen4")
+    if reserve > limits.max_tokens:
+        raise RequestError("min_answer_tokens exceeds max_tokens")
     return ChatParams(
-        messages=messages, max_tokens=limits.max_tokens,
+        messages=messages, max_tokens=limits.max_tokens, min_answer_tokens=reserve,
         temperature=limits.temperature,
         top_p=limits.top_p,
         top_k=limits.top_k,
@@ -412,7 +422,8 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False, *,
         thinking_budget=thinking_budget, template_kwargs=kw, tools=tools,
         tool_choice="required" if tools and (choice == "required" or forced) else None,
         response_format=response_format,
-        parallel_tool_calls=True if parallel_tc is None else parallel_tc)
+        parallel_tool_calls=True if parallel_tc is None else parallel_tc,
+        include_generation_details=body.get("include_generation_details") is True)
 
 
 def seeded_tool_call_id(seed: int, index: int = 0, *, turn_salt: Optional[int] = None) -> str:
@@ -439,6 +450,8 @@ def usage_json(u: Usage) -> dict:
         d["prompt_tokens_details"].update(image_tokens=int(v.get("image_tokens", 0)), images=int(v["images"]))
     if u.loop_guard:
         d["loop_guard"] = u.loop_guard
+    if u.generation_details:
+        d["generation_details"] = u.generation_details
     return d
 
 
@@ -623,6 +636,9 @@ def model_json(state: "ApiState") -> dict:
     runner = state.runner
     obj = dict(id=state.cfg.model_id, object="model", owned_by="local",
                vision=runner is not None and getattr(runner, "vision", None) is not None)
+    pointer = getattr(runner, "pointer", None)
+    if pointer is not None:
+        obj["extraction"] = pointer.capabilities
     max_ctx = _runner_max_ctx(runner)
     if max_ctx is not None:
         obj["context_length"] = max_ctx
@@ -908,6 +924,10 @@ def make_handler(state: ApiState):
             if self._unauthorized():
                 return
             path = self.path.split("?", 1)[0]
+            if cfg.decisions_only and path != "/v1/systemone" and not (
+                path in ("/v1/clairic", "/v1/extract") and getattr(state.runner, "pointer", None) is not None
+            ):
+                return self._error(404, "this model serves only /v1/systemone", "not_found", close=not self._drain())
             if path not in (
                 "/v1/chat/completions",
                 "/v1/messages",
@@ -1027,7 +1047,10 @@ def make_handler(state: ApiState):
                 try:
                     with state.gen_lock:
                         if path == "/v1/systemone":
-                            result = systemone.run_systemone(runner, body, model_id=cfg.model_id)
+                            score = systemone.run_clef if cfg.decisions_only else systemone.run_systemone
+                            result = score(runner, body, model_id=cfg.model_id)
+                        elif cfg.decisions_only:
+                            result = clairic.run_pointer(runner, body, model_id=cfg.model_id)
                         else:
                             result = clairic.run_clairic(runner, body, model_id=cfg.model_id)
                 except systemone.SystemOneValidationError as ex:

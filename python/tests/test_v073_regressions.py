@@ -3,8 +3,8 @@
 """Comprehensive CPU-only regression test suite for YASAKANI v0.7.3.
 
 Covers:
-  - Part A.1: Qwen4 assistant turn round-trip BPE symmetry (text + "\\n\\n<tool_call>",
-    "</think>\\n<tool_call>", exact "<think>\\n...\\n</think>" framing) and 16-entry
+  - Part A.1: Qwen4 assistant turn round-trip BPE symmetry (no added tool-call
+    separator, exact "<think>\\n...\\n</think>" framing) and 16-entry
     thread-safe LRU committed-turn token side-table (100% verbatim LCP hit when
     OpenCode omits reasoning_content and reformats JSON tool arguments).
   - Part A.2: Non-self-wiping Qwen4Engine.truncate when yskn_q4_truncate is unsupported
@@ -298,11 +298,11 @@ class PartAOpenCodeCacheHitTests(unittest.TestCase):
             }
         ]
 
-        # Bug 2-B-1: Non-empty text + tool_call round-trips with exact BPE token identity
+        # Issue #95: a generated tool call directly after text round-trips exactly.
         gen_cont_2b1 = self._encode_raw_gen([
             ("\nCheck file first.\n", False),
             ("</think>", True),
-            ("\nLet me check.\n\n", False),
+            ("\nLet me check.", False),
             ("<tool_call>", True),
             ("\n<function=read>\n<parameter=path>\nmain.py\n</parameter>\n</function>\n", False),
             ("</tool_call>", True),
@@ -316,7 +316,7 @@ class PartAOpenCodeCacheHitTests(unittest.TestCase):
         self.assertEqual(reasoning_2b1, "\nCheck file first.\n")
         self.assertEqual(len(tcs_2b1), 1)
 
-        # Also verify strip_leading_answer_newlines=True strips both leading '\n' and trailing '\n\n' before <tool_call>
+        # Also verify strip_leading_answer_newlines=True strips the leading newline.
         stream_stripped = qtok.Qwen4OutputStream(self.tok, in_reasoning=True, tools=read_tools, strip_leading_answer_newlines=True)
         ev_stripped = stream_stripped.feed(gen_cont_2b1, final=True)
         self.assertEqual("".join(v for k, v in ev_stripped if k == "content"), "Let me check.")
@@ -351,11 +351,10 @@ class PartAOpenCodeCacheHitTests(unittest.TestCase):
             user_prefix + expected_after_user,
         )
 
-        # Bug 2-B-2: Empty content + thinking + tool_call preserves exact "\n" between </think> and <tool_call>
+        # Issue #95: empty content does not introduce a newline before the tool call.
         gen_cont_2b2 = self._encode_raw_gen([
             ("\nDirect tool.\n", False),
             ("</think>", True),
-            ("\n", False),
             ("<tool_call>", True),
             ("\n<function=read>\n<parameter=path>\na.py\n</parameter>\n</function>\n", False),
             ("</tool_call>", True),
@@ -1428,11 +1427,11 @@ class PartBRuntimeGeneralizationBugfixTests(unittest.TestCase):
         self.assertEqual([t["function"]["name"] for t in norm_p.tools], ["beta"])
 
     def test_part_c_version_073_parity(self) -> None:
-        self.assertEqual(yasakani.__version__, "0.7.5")
+        self.assertEqual(yasakani.__version__, "0.7.6")
         QS = _load_module("_qs_v073_ver", REPO_ROOT / "quickstart" / "quickstart.py")
         H = _load_module("_h_v073_ver", REPO_ROOT / "harness" / "harness_files" / "harness.py")
-        self.assertEqual(QS.QS_VERSION, "0.7.5")
-        self.assertEqual(H.HARNESS_VERSION, "0.7.5")
+        self.assertEqual(QS.QS_VERSION, "0.7.6")
+        self.assertEqual(H.HARNESS_VERSION, "0.7.6")
 
 
 if __name__ == "__main__":

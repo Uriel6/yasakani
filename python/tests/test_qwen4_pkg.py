@@ -2244,6 +2244,19 @@ class TestRunnerAndOpenAiServer(unittest.TestCase):
             self.assertEqual(obj_b["usage"]["completion_tokens_details"]["reasoning_tokens"], 3)
             self.assertEqual(obj_b["choices"][0]["message"]["content"], "Final answer.")
             self.assertEqual(obj_b["choices"][0]["finish_reason"], "stop")
+
+            # The same model needs room for </think>, the answer and EOS.
+            for reserve, expected in [(0, 3), (8, 2)]:
+                ans_idx["k"] = 0
+                code, _, raw = self._request(port, "POST", "/v1/chat/completions", {
+                    "messages": [{"role": "user", "content": "Think briefly"}],
+                    "temperature": 0, "max_tokens": 12, "thinking_budget": 3, "min_answer_tokens": reserve,
+                })
+                self.assertEqual(code, 200, raw)
+                obj = json.loads(raw)
+                self.assertEqual(obj["usage"]["completion_tokens_details"]["reasoning_tokens"], expected)
+                self.assertEqual(obj["choices"][0]["message"]["content"], "Final answer.")
+                self.assertEqual(obj["choices"][0]["finish_reason"], "stop")
         finally:
             self._stop_server(httpd, eng)
 

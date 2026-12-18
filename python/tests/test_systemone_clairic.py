@@ -7,11 +7,12 @@ import base64
 import ctypes as C
 import http.client
 import json
+import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -273,6 +274,14 @@ class TestChineseNumbers(unittest.TestCase):
 
 
 class TestSystemOneAndClairic(unittest.TestCase):
+    def test_serve_clef_requires_backbone_before_starting_server(self):
+        from yasakani import cli
+
+        with tempfile.TemporaryDirectory() as folder:
+            args = cli.build_parser().parse_args(["serve-clef", "--checkpoint", folder])
+            with self.assertRaisesRegex(cli.YasakaniError, "model.safetensors.index.json"):
+                args.func(args)
+
     def _make_scorer(self):
         def scorer(prompt: str) -> Dict[str, float]:
             # Extract JSON payload after "Task:\n" (empty during shared-prefix-only prefill!)
@@ -514,6 +523,7 @@ class TestSystemOneAndClairic(unittest.TestCase):
         self.assertIsNone(mm_res["answers"]["phone"]["value"])
         self.assertGreater(mm_res["answers"]["phone"]["p_null"], 0.9)
 
+
     def test_http_routes_and_error_codes(self):
         tok = _MiniTok()
         runner = _MockRunner(tok, self._make_scorer(), json_fn=lambda p: {"due": "2026-11-02"})
@@ -581,6 +591,46 @@ class TestSystemOneAndClairic(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertEqual(data["answers"]["due"]["value"], "2026-11-02")
+
+            cfg.decisions_only = True
+            runner.head = Mock()
+            runner.head.score.return_value = ({"q": [0.25, 0.75], "ok": [0.9, 0.1]}, 123)
+            record = {"state": {"invoice": 1}, "questions": {
+                "q": {"type": "choice", "instructions": "pick", "criteria": {"z": "last", "a": "first"}},
+                "ok": {"type": "noul", "instructions": "valid?"},
+            }}
+            code, data, _ = req("POST", "/v1/systemone", record)
+            self.assertEqual(code, 200)
+            self.assertEqual(data["answers"]["q"]["choice"], "a")
+            self.assertEqual(data["answers"]["ok"]["noul"], 0.9)
+            self.assertEqual(data["usage"], {"input_tokens": 123, "output_tokens": 0})
+            for override, status in (({"questions": {}}, 422), ({"debias": "reverse"}, 400),
+                                     ({"videos": ["unsupported"]}, 400)):
+                code, _, _ = req("POST", "/v1/systemone", {**record, **override})
+                self.assertEqual(code, status)
+            runner.head.score.assert_called_once()
+            runner.vision = Mock()
+            code, models, _ = req("GET", "/v1/models")
+            self.assertEqual(code, 200)
+            self.assertTrue(models["data"][0]["vision"])
+            mixed = ["data:image/png;base64,AA==", {"mediaType": "image/jpeg", "base64": "AQ=="}]
+            # The minimal CPU suite does not install Pillow or Transformers.
+            # Test request normalization and delivery at the decision boundary.
+            with patch("yasakani.vision.read_image", side_effect=lambda url, *, rgba_white: url):
+                code, data, _ = req("POST", "/v1/systemone", {**record, "images": mixed})
+            self.assertEqual(code, 200, data)
+            runner.vision.assert_called_once_with(
+                images=[mixed[0], "data:image/jpeg;base64,AQ=="], return_tensors="pt"
+            )
+            self.assertIs(runner.head.score.call_args.args[-1], runner.vision.return_value)
+            with patch("yasakani.vision.read_image", side_effect=ValueError("undecodable image")):
+                code, data, _ = req("POST", "/v1/systemone", {**record, "images": mixed})
+            self.assertEqual(code, 400)
+            self.assertNotIn("answers", data)
+            self.assertEqual(runner.head.score.call_count, 2)
+            for endpoint in ("chat/completions", "messages", "responses", "clairic", "extract"):
+                code, _, _ = req("POST", f"/v1/{endpoint}", record)
+                self.assertEqual(code, 404, endpoint)
         finally:
             srv.shutdown()
             srv.server_close()

@@ -165,6 +165,9 @@ inline const Crc32cTables& crc32c_tables() {
 #if defined(YSKN_Q4_CRC_HW_GNU)
 __attribute__((target("sse4.2"))) inline uint32_t crc32c_hw_raw(uint32_t c, const uint8_t* p, size_t n) {
 #elif defined(YSKN_Q4_CRC_HW_MSVC)
+#if defined(__clang__)
+__attribute__((target("sse4.2")))
+#endif
 inline uint32_t crc32c_hw_raw(uint32_t c, const uint8_t* p, size_t n) {
 #endif
 #if defined(YSKN_Q4_CRC_HW_GNU) || defined(YSKN_Q4_CRC_HW_MSVC)

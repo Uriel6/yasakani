@@ -483,7 +483,7 @@ curl http://127.0.0.1:8765/v1/chat/completions -H "Content-Type: application/jso
 Supported request fields: `messages` (text, and images only with the optional image input below; the roles `system`, `developer`, `user`, `assistant` and `tool`), `tools` with `tool_choice`
 `auto`, `none`, `required` or a named function (see below), `max_tokens` / `max_completion_tokens`, `temperature` (0-2; 0 is greedy), `top_p`, `top_k` (at most 20),
 `min_p`, `seed`, `stop` (up to 4 strings), `stream` with `stream_options.include_usage`, `reasoning_effort` (`low`, `medium`, `high`, `xhigh`),
-`chat_template_kwargs` (for example `{"enable_thinking": false}`), `ignore_eos`, `loop_guard`. The defaults are the model's own:
+`chat_template_kwargs` (for example `{"enable_thinking": false}`), `ignore_eos`, `loop_guard`, and `include_generation_details` (Qwen4, see below). The defaults are the model's own:
 temperature 1.0, top_p 0.95, top_k 20. Not supported (answered with 400): images when the server runs without the image input options, the old `functions` / `function_call` fields, `n` other than 1, `logprobs`.
 
 Tool calling (new in 0.1.1): send `tools` (functions) with `tool_choice` `"auto"` (the default) or `"none"`. The model's own chat template
@@ -492,6 +492,14 @@ finished call arrives as one chunk with the whole arguments. Send the results ba
 not fit into the context is answered with 400 and the error code `context_length_exceeded` before any text is sent. Also accepted:
 `thinking_budget` (a number of tokens after which the thinking is closed and the answer starts; 0 = no limit) and
 `"thinking": {"type": "enabled"}` / `{"type": "disabled"}`. Tool calling is new and has been tested far less than plain chat.
+
+Qwen4 Chat Completions accepts `min_answer_tokens` (a non-negative integer; omitted, `null`, or `0` leaves generation unchanged).
+A positive value sets aside space for the answer or tool call, plus `</think>` and EOS, within both the effective
+completion limit and the context remaining after the prompt. The resulting thinking cap applies even when
+`thinking_budget` is unset and has no configured default, or is `0`. With a positive `thinking_budget`, the lower cap wins.
+With thinking disabled, generation is unchanged, but there must still be room for the requested answer and EOS.
+Invalid or impossible reservations (including no room for at least one thinking token when thinking is enabled,
+or `ignore_eos: true` with thinking enabled) return HTTP 400. A reservation does not force a minimum answer length.
 
 Since 0.1.4 `tool_choice` `"required"` and a named function (`{"type": "function", "function": {"name": "get_weather"}}`) are accepted
 too (contributed in [#8](https://github.com/yasakani-dev/yasakani/pull/8)), but not enforced: the engine has no constrained decoding, so the request runs as `"auto"` and the
@@ -516,6 +524,13 @@ print(r.choices[0].message.tool_calls)
 * **Loop guard.** If the thinking falls into an endless repetition, the guard cuts it, asks the model to answer from what it has written, and reports this in
   `usage.loop_guard`. Pass `"loop_guard": false` to turn it off. Since 0.1.4 the guard and `thinking_budget` cut at a point that depends only on
   the generated tokens, so the answer does not depend on the look-ahead.
+* **Qwen4 truncation details.** On `/v1/chat/completions`, send `"include_generation_details": true` to get `usage.generation_details`
+  only when `finish_reason` is `length`. In a stream it appears in the final usage chunk only if `stream_options.include_usage` is also `true`.
+  `termination_phase` is `reasoning`, `answer`, or `tool_call` (an unclosed call, including a required-tool fallback cut short).
+  `termination_cause` is `max_tokens`, `context_limit`, `loop_guard`, or `unknown` if the limit cannot be identified. `loop_guard` refers to
+  the existing `usage.loop_guard` object and does not repeat its fields. A guard hit that only closes thinking is not the final cause if
+  generation continues and later reaches a limit. `thinking_budget_exhausted` indicates that the thinking-budget bridge was triggered,
+  not that it ended the turn. The flag is off by default and does not change `finish_reason`, token counts, or `stop`/`tool_calls` responses.
 * Input, thinking and answer together are limited to the context length (262,144 tokens by default; `--max-ctx` lowers it and the memory it needs).
 * Asking again with the earlier conversation in front of a new question does not recompute the earlier turns (`usage.prompt_tokens_details.cached_tokens`).
   Since 0.1.4 the same long document followed by a different question is not read again either (when the document comes before the question
