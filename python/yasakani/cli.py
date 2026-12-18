@@ -264,7 +264,18 @@ def _add_qwen4_args(sp: argparse.ArgumentParser, *, host_experts: bool = False) 
                         "$YASAKANI_Q4_DFLASH2 or files.draft in yasakani.json)")
     g.add_argument("--vision-file", default=None, metavar="PATH",
                    help="path to a Qwen4 Vision Tower YQV4 sidecar (.yskn; default: $YASAKANI_Q4_VISION_FILE "
-                        "or files.vision in yasakani.json)")
+                        "or files.vision in yasakani.json); with --vision-backend vk-mtmd: the mmproj GGUF of Qwen4-35B-A3B")
+    g.add_argument("--vision-backend", choices=("cuda", "vk-mtmd"), default=None,
+                   help="where the Qwen4 Vision Tower runs: cuda (default; the engine's own tower on the NVIDIA GPU) or vk-mtmd "
+                        "(optional: llama.cpp mtmd + ggml-vulkan on a Vulkan device such as an integrated GPU, 0 MB of NVIDIA "
+                        "VRAM; needs --vision-file <mmproj GGUF> and --vision-vk-llama-dir).  "
+                        "Default: $YASAKANI_Q4_VISION_BACKEND or cuda")
+    g.add_argument("--vision-vk-device", default=None, metavar="DEV",
+                   help="Vulkan device of --vision-backend vk-mtmd: auto (the integrated GPU), N or VulkanN, or a part of the "
+                        "device description (for example 780M).  Default: $YASAKANI_VISION_VK_DEVICE or auto")
+    g.add_argument("--vision-vk-llama-dir", default=None, metavar="DIR",
+                   help="folder with a Vulkan build of llama.cpp (mtmd, llama, ggml, ggml-base, ggml-vulkan and ggml-cpu "
+                        "libraries; nothing is bundled) for --vision-backend vk-mtmd.  Default: $YASAKANI_VISION_VK_LLAMA_DIR")
 
 
 def _add_suppress_args(sp: argparse.ArgumentParser) -> None:
