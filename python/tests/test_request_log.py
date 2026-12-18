@@ -1,0 +1,156 @@
+"""Opt-in per-request telemetry line (YASAKANI_REQUEST_LOG=1), end to end with the C stub engine."""
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tests import support
+from tests.test_anthropic import EOS, _StubFormatter
+from yasakani import server as ysrv
+from yasakani.chat import ChatRunner, Usage
+from yasakani.server import ApiState, ServerConfig, bind
+
+PREFIX = "yasakani-request "
+SECRET = "PROMPT-TEXT-MUST-NOT-BE-LOGGED"
+KEYS = {"id", "t", "wait_ms", "prompt_tokens", "cached_tokens", "new_tokens", "prefill_ms", "gen_ms",
+        "completion_tokens", "reasoning_tokens", "total_ms", "status", "finish", "stream", "conv_cache"}
+
+
+class RequestLogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.stub = support.Stub()
+        cls.fmt = _StubFormatter()
+
+    def start(self, env_value):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.stub.clear_scripts()
+        self.stub.delay_us(0)
+        self.engine = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000)
+        env = {k: v for k, v in os.environ.items() if k != "YASAKANI_REQUEST_LOG"}
+        if env_value is not None:
+            env["YASAKANI_REQUEST_LOG"] = env_value
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.state = ApiState(ServerConfig(port=0))
+        self.state.runner = ChatRunner(self.engine, self.fmt, seed0=1)
+        self.httpd = bind(self.state)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.err = io.StringIO()
+        patcher = mock.patch("sys.stderr", self.err)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        if getattr(self, "httpd", None):
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.engine.close()
+            self.tmp.cleanup()
+            self.httpd = None
+
+    def post(self, path, body):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        self.addCleanup(conn.close)
+        conn.request("POST", path, body=json.dumps(body).encode("utf-8"),
+                     headers={"Host": f"127.0.0.1:{self.port}", "Content-Type": "application/json"})
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+
+    def lines(self, want, timeout=3.0):
+        """The telemetry lines written so far, waiting up to ``timeout`` for ``want`` of them (written after the reply)."""
+        end = time.monotonic() + timeout
+        while True:
+            got = [ln for ln in self.err.getvalue().splitlines() if ln.startswith(PREFIX)]
+            if len(got) >= want or time.monotonic() > end:
+                return [json.loads(ln[len(PREFIX):]) for ln in got]
+            time.sleep(0.02)
+
+    def chat(self, stream=False, path="/v1/messages"):
+        self.stub.push(self.fmt.encode("Hello there").tolist() + [EOS])
+        body = {"model": "m", "max_tokens": 64, "messages": [{"role": "user", "content": SECRET}]}
+        if stream:
+            body["stream"] = True
+        return self.post(path, body)
+
+    def test_off_by_default_writes_nothing(self):
+        self.start(None)
+        status, _ = self.chat()
+        self.assertEqual(status, 200)
+        time.sleep(0.2)
+        self.assertEqual(self.lines(0, timeout=0), [])
+
+    def test_zero_means_off(self):
+        self.start("0")
+        status, _ = self.chat()
+        self.assertEqual(status, 200)
+        time.sleep(0.2)
+        self.assertEqual(self.lines(0, timeout=0), [])
+
+    def test_one_line_per_request_with_counts_and_timings(self):
+        self.start("1")
+        status, raw = self.chat()
+        self.assertEqual(status, 200)
+        usage = json.loads(raw)["usage"]
+        recs = self.lines(1)
+        self.assertEqual(len(recs), 1)
+        rec = recs[0]
+        self.assertEqual(set(rec), KEYS)
+        self.assertEqual(rec["id"], 1)
+        self.assertEqual(rec["status"], "ok")
+        self.assertFalse(rec["stream"])
+        self.assertEqual(rec["finish"], "stop")
+        self.assertEqual(rec["completion_tokens"], usage["output_tokens"])
+        self.assertGreater(rec["prompt_tokens"], 0)
+        self.assertEqual(rec["new_tokens"], rec["prompt_tokens"] - rec["cached_tokens"])
+        self.assertGreaterEqual(rec["wait_ms"], 0)
+        self.assertGreaterEqual(rec["total_ms"], rec["wait_ms"])
+        self.assertLessEqual(abs(rec["t"] - time.time()), 30)
+        self.assertNotIn(SECRET, self.err.getvalue())
+
+    def test_stream_and_counter(self):
+        self.start("1")
+        self.assertEqual(self.chat(stream=True)[0], 200)
+        self.assertEqual(self.chat(path="/v1/chat/completions")[0], 200)
+        recs = self.lines(2)
+        self.assertEqual([r["id"] for r in recs], [1, 2])
+        self.assertTrue(recs[0]["stream"])
+        self.assertEqual([r["status"] for r in recs], ["ok", "ok"])
+
+    def test_rejected_request_still_logged(self):
+        self.start("1")
+        status, _ = self.post("/v1/messages", {"model": "m", "max_tokens": 64})   # no messages
+        self.assertEqual(status, 400)
+        recs = self.lines(1)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["status"], "rejected")
+        self.assertIsNone(recs[0]["prompt_tokens"])
+        self.assertIsNone(recs[0]["wait_ms"])
+
+
+class RequestRecordUnitTests(unittest.TestCase):
+    def test_parallel_wait_comes_from_queue_ms_and_conv_cache_deltas(self):
+        log = ysrv.RequestLog(True)
+        rec = log.begin({"saves": 3, "restores": 1, "exact_hits": 0, "tokens_avoided": 100, "dropped": 2})
+        rec.usage(Usage(prompt_tokens=50, cached_tokens=40, completion_tokens=5, prefill_ms=12.5, gen_ms=80.0,
+                        finish="length", queue_ms=7.0))
+        d = rec.finish("ok", {"saves": 4, "restores": 2, "exact_hits": 1, "tokens_avoided": 140, "dropped": 2}, stream=False)
+        self.assertEqual(d["wait_ms"], 7.0)
+        self.assertEqual(d["new_tokens"], 10)
+        self.assertEqual(d["finish"], "length")
+        self.assertEqual(d["conv_cache"], {"saves": 1, "restores": 1, "exact_hits": 1, "tokens_avoided": 40, "dropped": 0})
+
+    def test_disabled_log_begins_nothing(self):
+        self.assertIsNone(ysrv.RequestLog(False).begin(None))
+
+
+if __name__ == "__main__":
+    unittest.main()
