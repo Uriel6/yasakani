@@ -79,6 +79,10 @@ class Qwen4Error(_BaseError):
     """Engine or C ABI error raised by the Qwen4 native runtime."""
 
 
+class KvReservationError(Qwen4Error):
+    """Insufficient physical backing before the native call committed any tokens."""
+
+
 # ---- Constants matching qwen4_capi.h --------------------------------------------------------------------------------
 ABI_VERSION = 1
 VOCAB_SIZE = 248320
@@ -172,6 +176,7 @@ STATUS_ERR_CTX_FULL = -7
 STATUS_ERR_CANCELLED = -8
 STATUS_ERR_UNSUPPORTED = -9
 STATUS_ERR_INTERNAL = -10
+STATUS_ERR_KV_RESERVE = -11
 
 # KV cache modes
 KV_ROTG4 = 0
@@ -258,6 +263,17 @@ class Qwen4Info(C.Structure):
     ]
 
 
+class Qwen4KvInfo(C.Structure):
+    _fields_ = [
+        ("capacity", C.c_int32),
+        ("limit", C.c_int32),
+        ("position", C.c_int32),
+        ("reserved", C.c_int32),
+        ("mapped_bytes", C.c_uint64),
+        ("vram_bytes", C.c_uint64),
+    ]
+
+
 # ---- Function signatures --------------------------------------------------------------------------------------------
 P = C.c_void_p
 U8 = C.c_uint8
@@ -323,6 +339,10 @@ VISION_SIGNATURES: Dict[str, Tuple[list, Any]] = {
         ],
         I32,
     ),
+}
+
+KV_SIGNATURES = {
+    "yskn_q4_kv_control": ([P, I32, I32, C.POINTER(Qwen4KvInfo)], I32),
 }
 
 OPTIONAL_SIGNATURES: Dict[str, Tuple[list, Any]] = {
@@ -662,6 +682,7 @@ class Qwen4NativeLib:
 
         for sig_map in (
             OPTIONAL_SIGNATURES,
+            KV_SIGNATURES,
             LOOP_SIGNATURES,
             STEER_SIGNATURES,
             STEER_STATS_SIGNATURES,
@@ -870,6 +891,9 @@ class Qwen4Engine:
         self._suppress_arr: Optional[np.ndarray] = None
         self._cached_steer_count: int = 0
         self._cached_cast_stats: Tuple[int, int] = (0, 0)
+        self.dynamic_kv = os.environ.get("YSKN_Q4_DYNAMIC_KV") == "1"
+        if self.dynamic_kv and "yskn_q4_kv_control" not in self._f:
+            raise Qwen4Error("YSKN_Q4_DYNAMIC_KV requires a dynamic-KV CUDA library")
 
         kv_code = KV_ROTG4 if kv_mode in (KV_ROTG4, "rotg4") else (KV_BF16 if kv_mode in (KV_BF16, "bf16") else int(kv_mode))
         ple_code = PLE_MODE_BY_NAME[ple_mode] if isinstance(ple_mode, str) else int(ple_mode)
@@ -931,10 +955,32 @@ class Qwen4Engine:
                     if info.fixed_state_bytes > 0:
                         self.fixed_state_bytes = int(info.fixed_state_bytes)
 
+            if self.dynamic_kv:
+                self.kv_control()
             self._logits_buf = np.empty(self.vocab_size, dtype=np.float32)
         except Exception:
             self.close()
             raise
+
+    def kv_control(self, *, limit: int = 0, reserve_to: int = 0) -> dict[str, int]:
+        """Snapshot dynamic KV, trim to the live prefix under a new limit, or preflight a reservation."""
+        if not self.dynamic_kv:
+            raise Qwen4Error("dynamic KV is not enabled")
+        for value in (limit, reserve_to):
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_NATIVE_CTX:
+                raise ValueError("invalid KV token count")
+        if limit and reserve_to:
+            raise ValueError("cannot set a limit and reserve in one operation")
+        with self._lock:
+            self._need_open()
+            info = Qwen4KvInfo()
+            rc = self._f["yskn_q4_kv_control"](self._handle, limit, reserve_to, C.byref(info))
+            if rc != STATUS_OK:
+                raise Qwen4Error(f"KV control failed ({rc}): {self.lib.last_error()}")
+            self.max_ctx = info.limit
+            self.vram_bytes = info.vram_bytes
+            return {"capacity": info.capacity, "limit": info.limit, "position": info.position,
+                    "mapped_bytes": info.mapped_bytes, "vram_bytes": info.vram_bytes}
 
     def _need_open(self, *, for_reset: bool = False) -> None:
         if not self._handle:
@@ -943,6 +989,8 @@ class Qwen4Engine:
             raise Qwen4Error(f"{self._reset_error}. Reset or reopen the Qwen4 engine before reuse.")
 
     def _check(self, rc: int, op: str, *, recover: bool = False) -> None:
+        if rc == STATUS_ERR_KV_RESERVE:
+            raise KvReservationError(f"{op}: {self.lib.last_error()}")
         if rc != STATUS_OK:
             # A failed native call leaves a state that keep_after_disconnect will not keep.  The exception: step_draft refused
             # because the cancel flag was already set (qwen4_capi.cpp checks it before the round and changes nothing).
@@ -957,6 +1005,8 @@ class Qwen4Engine:
 
     def _reset_after_error(self, error: Exception) -> None:
         """Recover from a potentially partial native update while retaining its diagnostic."""
+        if isinstance(error, KvReservationError):
+            return
         try:
             self._reset_locked()
         except Exception as reset_error:
@@ -1537,6 +1587,8 @@ class Qwen4Engine:
         info = Qwen4DraftOut()
         with self._lock:
             self._need_open()
+            if self.dynamic_kv and len(self._fed_ids) >= self.max_ctx:
+                raise Qwen4Error(f"context full at max_ctx={self.max_ctx}")
             rc = int(
                 self._f["yskn_q4_step_draft"](
                     self._handle,
@@ -1734,6 +1786,8 @@ class Qwen4Engine:
             raise ValueError("read_prompt requires at least one token ID")
         with self._lock:
             self._need_open()
+            if len(ids) > self.max_ctx:
+                raise Qwen4Error(f"read_prompt overflow: {len(ids)} > max_ctx={self.max_ctx}")
             result = self._read_prompt(ids)
             self._prompt_boundary = len(ids)
             return result
@@ -1820,6 +1874,8 @@ class Qwen4Engine:
             return self.read_prompt(ids)
         with self._lock:
             self._need_open()
+            if len(ids) > self.max_ctx:
+                raise Qwen4Error(f"read_prompt_multimodal overflow: {len(ids)} > max_ctx={self.max_ctx}")
             if mm_sig is not None and self._fed_mm_sig == mm_sig:
                 fed = self._fed_ids
                 lcp = 0

@@ -1432,6 +1432,9 @@ inline bool q4_state_take_host(const HybridSpecController& live, const void* blo
 #include "q4_vision.hpp"
 #include "q4_loop.hpp"
 #include "q4_state_blob.hpp"
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+#include "q4_kv_vmm.hpp"
+#endif
 #include <atomic>
 #include <cuda_runtime.h>
 #include <map>
@@ -1577,6 +1580,7 @@ struct LayerChecksum {
 
 // state_restore refuses the blob (damaged, another load, other settings): nothing of the live state was written.
 struct Q4StateRefused : std::runtime_error { using std::runtime_error::runtime_error; };
+struct Q4KvRefused : std::runtime_error { using std::runtime_error::runtime_error; };
 // save / restore asked where it cannot run (position 0, multimodal state, buffer too small).
 struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_error; };
 
@@ -1674,7 +1678,12 @@ class EngineQwen4 {
   int vocab_size() const { return V_; }
   int hidden_size() const { return H_; }
   int num_layers() const { return L_; }
-  int max_ctx() const { return max_ctx_; }
+  int max_ctx() const { return kv_limit_; }
+  int kv_capacity() const { return max_ctx_; }
+  bool dynamic_kv() const;
+  size_t kv_mapped_bytes() const;
+  void set_kv_limit(int limit);
+  void reserve_kv(int end);
   int position() const { return pos_; }
   bool kv_is_rotg4() const { return use_rotg4_; }
   bool has_dflash2() const { return dflash_ != nullptr; }
@@ -1690,7 +1699,7 @@ class EngineQwen4 {
     return nq * (use_rotg4_ ? 576LL : 2112LL);
   }
   size_t vram_bytes() const {
-    return vram_alloc_ + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
+    return vram_alloc_ + kv_mapped_bytes() + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
            loop_.adapter_bytes + loop_.scratch_bytes + steer_.vram_bytes()
 #if defined(YSKN_HIP_RDNA4)
            + head_screen_.vram_bytes()
@@ -1767,6 +1776,8 @@ class EngineQwen4 {
   void destroy_graph();
   void release_resources() noexcept;
   void sync_streams_quiescent();
+  void trim_kv();
+  void reset_state();
   int32_t prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk, bool capture_prompt_ckpt);
   void build_ple_host(const int32_t* ids, int T, int32_t ctx_prev2, int32_t ctx_prev1,
                       float* dst_f32, uint16_t* dst_h) const;
@@ -1796,6 +1807,10 @@ class EngineQwen4 {
 
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;
+  int kv_limit_ = max_ctx_;  // max_ctx_ remains the immutable physical layout stride
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  std::unique_ptr<Q4CudaKv> kv_pages_;
+#endif
   int num_sms_ = 128;
   int sm_major_ = 0, sm_minor_ = 0, warp_size_ = 32;
   size_t max_smem_per_block_ = 98304u;
