@@ -1626,7 +1626,10 @@ class EngineQwen4 {
   void reset();
   void truncate_history(int new_pos);
   bool truncate(int32_t new_pos);
-  int32_t prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk = nullptr);
+  int32_t prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk = nullptr,
+                  float* out_hidden = nullptr);
+  void prefill_pointer(const int32_t* ids, int n_tokens, const int32_t* spans, int n_spans,
+                       float* out, int out_floats);
   int32_t decode_one(int32_t tok_id, bool use_graph = true, bool update_draft = true);
   SpecRoundResult decode_speculative_round(
       int32_t frontier_tok, int max_draft,
@@ -1768,7 +1771,14 @@ class EngineQwen4 {
   void destroy_graph();
   void release_resources() noexcept;
   void sync_streams_quiescent();
-  int32_t prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk, bool capture_prompt_ckpt);
+  struct PointerCapture {
+    const int32_t* spans;
+    int fields, start_pos;
+    float* scores;
+  };
+  const PointerCapture* pointer_capture_ = nullptr;
+  int32_t prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk, bool capture_prompt_ckpt,
+                           float* out_hidden = nullptr);
   void build_ple_host(const int32_t* ids, int T, int32_t ctx_prev2, int32_t ctx_prev1,
                       float* dst_f32, uint16_t* dst_h) const;
   void upload_ple_host_async(int T, const float* src_f32, const uint16_t* src_h);

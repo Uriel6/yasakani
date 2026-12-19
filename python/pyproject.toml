@@ -21,6 +21,7 @@ classifiers = [
 yasakani = "yasakani.cli:main"
 
 [project.optional-dependencies]
+clef = ["torch>=2.6", "safetensors>=0.4", "regex"]
 vision = ["Pillow>=10"]
 clef-full = ["torch>=2.6", "safetensors>=0.4", "transformers>=5.27.1,<6", "accelerate>=1", "Pillow>=10", "regex"]
 

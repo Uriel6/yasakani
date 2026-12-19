@@ -18,7 +18,7 @@ CLEF_MAX_CTX = 16384
 OUTPUT_TENSOR = "lm_head.weight"
 
 
-class ClefVkFeatures:
+class ClefEngineFeatures:
     def __init__(self, engine: Qwen4Engine, checkpoint: str | Path):
         self.engine = engine
         self.max_ctx = min(int(engine.max_ctx), CLEF_MAX_CTX)

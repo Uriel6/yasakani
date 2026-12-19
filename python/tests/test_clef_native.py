@@ -108,11 +108,11 @@ class TestPrefillPointer(unittest.TestCase):
 
 
 @unittest.skipUnless(all(importlib.util.find_spec(p) for p in ("torch", "safetensors")), "needs torch and safetensors")
-class TestClefVkFeatures(unittest.TestCase):
+class TestClefEngineFeatures(unittest.TestCase):
     def test_option_rows_come_from_the_bf16_output_embedding(self):
         import torch
         from safetensors.torch import save_file
-        from yasakani.clef_vk import ClefVkFeatures
+        from yasakani.clef_engine import ClefEngineFeatures
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
@@ -122,7 +122,7 @@ class TestClefVkFeatures(unittest.TestCase):
                 json.dumps({"weight_map": {"lm_head.weight": "model-00001-of-00001.safetensors"}}))
             engine = mock.Mock(max_ctx=32768, vocab_size=6)
             engine.prefill_hidden.return_value = np.ones((3, qnat.HIDDEN_SIZE), np.float32)
-            features = ClefVkFeatures(engine, path)
+            features = ClefEngineFeatures(engine, path)
             self.assertEqual((features.max_ctx, features.vocab_size), (16384, 6))
             hidden, rows = features.clef_features([1, 2, 3], [4, 1, 4])
             engine.reset.assert_called_once_with()
