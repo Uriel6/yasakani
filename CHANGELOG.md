@@ -2,7 +2,9 @@
 
 English index of YASAKANI release milestones. For complete per-release notes, checksums, and verification conditions, see [Full release history (English)](docs/RELEASE_NOTES.md), [公開版の更新記録（日本語）](docs/RELEASE_NOTES.ja.md), and [GitHub Releases](https://github.com/yasakani-dev/yasakani/releases).
 
-## [v0.7.7] — December 2026
+## [v0.7.7] — December 19, 2026
+
+[Release](https://github.com/yasakani-dev/yasakani/releases/tag/v0.7.7) · [EN](docs/RELEASE_NOTES.md) · [JA](docs/RELEASE_NOTES.ja.md)
 
 Architecture v2 control-plane upgrades, six integrated community PRs, and README streamlining. Existing downloaded model folders require no re-download. For final DLL byte sizes and SHA-256 checksums, see the GitHub release page and `SHA256SUMS.txt`.
 
