@@ -83,6 +83,15 @@ if(NOT YSKN_HIP AND NOT YSKN_INK2_HOST_ONLY)
   find_package(CUDAToolkit REQUIRED)
 endif()
 
+set(YSKN_MISTRAL5_CORE "" CACHE PATH "Optional Basalt v0.9.0 source tree for the Nano compute libraries")
+if(YSKN_MISTRAL5_CORE)
+  if(YSKN_HIP OR YSKN_INK2_HOST_ONLY OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "yskn_nano requires Linux CUDA")
+  endif()
+  enable_language(C)
+  add_subdirectory(src/mistral5)
+endif()
+
 if(NOT YSKN_INK2_HOST_ONLY)
 
 set(YSKN_GPU_SRCS

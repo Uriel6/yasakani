@@ -288,6 +288,9 @@ Earlier, the released `yskn_qwen4.dll` of 0.6.3 had SHA-256 `4922660d712c39d85c6
 
 ## Linux (building from source)
 
+For the separate experimental single-stream `yskn_nano` executable on Linux Blackwell,
+see [Mistral 5 Nano](docs/MISTRAL5_NANO.md). It needs an external model library and is off by default.
+
 The engine also builds on Linux, as `libyskn.so` (contributed in [#3](https://github.com/yasakani-dev/yasakani/pull/3)). This is building
 from source, tested by contributors, not an official release: there is no prebuilt Linux release or launcher, the quickstart (`START.cmd`)
 is for Windows, and the speed tables were measured with the Windows build only. An official Linux release (prebuilt files, a
