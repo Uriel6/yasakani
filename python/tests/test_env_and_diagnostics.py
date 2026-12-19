@@ -58,7 +58,7 @@ class EnvConfigUnificationTests(unittest.TestCase):
         )
 
     def test_dump_resolved_env_redacts_secrets(self) -> None:
-        secret = "sk-super-secret-value-9876"
+        secret = "dummy-redacted-value-9876"
         env = {
             "YSKN_API_KEY": secret,
             "YASAKANI_API_KEY": "legacy-secret",
