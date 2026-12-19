@@ -2,6 +2,7 @@
 // YASAKANI Qwen4-35B-A3B Standalone Engine Implementation
 // (v7: DenseTurbo 1-KRN Out+HC / 1-KRN HC_pre / 1020-CTA Head + Prefill BF16-TC + DFlash2 + Native LNORD + PLE4)
 #include "engine_qwen4.hpp"
+#include "q4_prefill_chunk.hpp"
 #include "q4_h2d_stage.hpp"
 #include <algorithm>
 #include <atomic>
@@ -3633,6 +3634,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   const int idx_chunk_cap = kTmax;
 #endif
   const int loop_chunk_cap = loop_.on ? loop_.max_tokens : kTmax;
+  const bool align_tail = yskn_q4::align_prefill_tail();
   const int pos_end = pos_ + N;
   const int dfl_keep_start = std::max(0, pos_end - Q4DFlash2::kWin);
   auto check_prefill_cancel = [&]() {
@@ -3657,7 +3659,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   int32_t ple_ready_ctx2 = 0, ple_ready_ctx1 = 0;
   auto ple_chunk_T = [&](int chunk_pos, int chunk_off) {
     const int chunk_cap = q4_qsa_is_sparse(chunk_pos + kTmax - 1) ? idx_chunk_cap : kTmax;
-    return std::min(std::min(chunk_cap, loop_chunk_cap), N - chunk_off);
+    return yskn_q4::prefill_chunk_rows(N - chunk_off, std::min(chunk_cap, loop_chunk_cap), align_tail);
   };
   auto prepare_ple = [&](int chunk_off, int chunk_T) {
     build_ple_host(ids + chunk_off, chunk_T, ple_ctx2_h_[0], ple_ctx2_h_[1],
@@ -3687,7 +3689,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     int cap = q4_qsa_is_sparse(pos_ + kTmax - 1) ? idx_chunk_cap : kTmax;
 #endif
     cap = std::min(cap, loop_chunk_cap);
-    const int T = std::min(cap, N - off);
+    const int T = yskn_q4::prefill_chunk_rows(N - off, cap, align_tail);
     const bool is_last = (off + T == N);
     ck(cudaMemcpyAsync(d_ids_, ids + off, T * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill ids");
 #if defined(YSKN_HIP_RDNA4)
@@ -3860,6 +3862,7 @@ int32_t EngineQwen4::prefill_multimodal(
   } tmp{st_, nullptr, nullptr, nullptr};
 
   const int loop_chunk_cap = loop_.on ? loop_.max_tokens : kTmax;
+  const bool align_tail = yskn_q4::align_prefill_tail();
   const int chunk_max = std::min(N, loop_chunk_cap);
   ck(cudaMalloc(&tmp.d_mrope, size_t(3) * chunk_max * sizeof(int32_t)), "mm d_mrope");
   if (n_vis_toks > 0) {
@@ -3894,7 +3897,7 @@ int32_t EngineQwen4::prefill_multimodal(
     check_mm_cancel();
     int cap = q4_qsa_is_sparse(pos_ + kTmax - 1) ? idx_chunk_cap : kTmax;
     cap = std::min(cap, loop_chunk_cap);
-    const int T = std::min(cap, N - off);
+    const int T = yskn_q4::prefill_chunk_rows(N - off, cap, align_tail);
     const bool is_last = (off + T == N);
 
     h_vpos.clear();
