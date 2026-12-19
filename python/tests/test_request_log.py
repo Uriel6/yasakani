@@ -21,7 +21,7 @@ from yasakani.server import ApiState, ServerConfig, bind
 PREFIX = "yasakani-request "
 SECRET = "PROMPT-TEXT-MUST-NOT-BE-LOGGED"
 KEYS = {"id", "t", "wait_ms", "prompt_tokens", "cached_tokens", "new_tokens", "prefill_ms", "gen_ms",
-        "completion_tokens", "reasoning_tokens", "total_ms", "status", "finish", "stream", "conv_cache"}
+        "completion_tokens", "reasoning_tokens", "total_ms", "status", "finish", "stream", "conv_cache", "ttft_ms", "loop_guard"}
 
 
 class RequestLogTests(unittest.TestCase):
@@ -112,6 +112,9 @@ class RequestLogTests(unittest.TestCase):
         self.assertGreater(rec["prompt_tokens"], 0)
         self.assertEqual(rec["new_tokens"], rec["prompt_tokens"] - rec["cached_tokens"])
         self.assertGreaterEqual(rec["wait_ms"], 0)
+        self.assertGreaterEqual(rec["ttft_ms"], rec["wait_ms"])
+        self.assertIsNone(rec["loop_guard"])
+        self.assertEqual(list(rec)[-2:], ["ttft_ms", "loop_guard"])
         self.assertGreaterEqual(rec["total_ms"], rec["wait_ms"])
         self.assertLessEqual(abs(rec["t"] - time.time()), 30)
         self.assertNotIn(SECRET, self.err.getvalue())
@@ -134,6 +137,8 @@ class RequestLogTests(unittest.TestCase):
         self.assertEqual(recs[0]["status"], "rejected")
         self.assertIsNone(recs[0]["prompt_tokens"])
         self.assertIsNone(recs[0]["wait_ms"])
+        self.assertIsNone(recs[0]["ttft_ms"])
+        self.assertIsNone(recs[0]["loop_guard"])
 
 
 class RequestRecordUnitTests(unittest.TestCase):
@@ -147,6 +152,21 @@ class RequestRecordUnitTests(unittest.TestCase):
         self.assertEqual(d["new_tokens"], 10)
         self.assertEqual(d["finish"], "length")
         self.assertEqual(d["conv_cache"], {"saves": 1, "restores": 1, "exact_hits": 1, "tokens_avoided": 40, "dropped": 0})
+
+    def test_ttft_uses_first_prompt_reading_and_wait(self):
+        rec = ysrv.RequestLog(True).begin(None)
+        rec.usage(Usage(queue_ms=7.0, prompt_ms=12.3, prefill_ms=99.0))
+        self.assertEqual(rec.finish("ok", None, stream=False)["ttft_ms"], 19.3)
+
+    def test_loop_guard_reports_only_counts(self):
+        rec = ysrv.RequestLog(True).begin(None)
+        rec.usage(Usage(queue_ms=0, loop_guard={"where": "reasoning", "kind": "repeat", "period": 3,
+                                                "run": 4, "at": 12, "tokens_before": 15,
+                                                "answer_tokens": 5, "extra_tokens": 6, "text": SECRET}))
+        d = rec.finish("ok", None, stream=False)
+        self.assertEqual(d["loop_guard"], {"period": 3, "run": 4, "at": 12, "tokens_before": 15,
+                                          "answer_tokens": 5, "extra_tokens": 6})
+        self.assertNotIn(SECRET, json.dumps(d))
 
     def test_disabled_log_begins_nothing(self):
         self.assertIsNone(ysrv.RequestLog(False).begin(None))

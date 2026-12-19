@@ -289,8 +289,8 @@ class ServerConfig:
 
 class RequestLog:
     """Opt-in per-request telemetry: with ``YASAKANI_REQUEST_LOG=1`` every chat request writes one ``yasakani-request {json}``
-    line to stderr after its answer (counts and timings only: never prompt text, headers, keys or the client address).
-    Off (unset or 0) it writes nothing."""
+    line to stderr after its answer (counts and timings including ttft_ms and loop_guard counts: never prompt text, headers,
+    keys or the client address).  Off (unset or 0) it writes nothing."""
 
     CONV_CACHE_KEYS = ("saves", "restores", "exact_hits", "tokens_avoided", "dropped")
 
@@ -343,6 +343,10 @@ class RequestRecord:
         if self._cc0 is not None and conv_cache_status is not None:
             cc = {k: conv_cache_status.get(k, 0) - self._cc0.get(k, 0) for k in RequestLog.CONV_CACHE_KEYS}
         num = (lambda v: v) if u is not None else (lambda v: None)
+        # No common first-token callback for all paths: use wait plus the first prompt reading, not all-stage prefill_ms.
+        ttft = round((wait or 0.0) + float(u.prompt_ms), 1) if u is not None else None
+        guard = ({k: u.loop_guard[k] for k in ("period", "run", "at", "tokens_before", "answer_tokens", "extra_tokens")
+                  if k in u.loop_guard and type(u.loop_guard[k]) is int} if u is not None and u.loop_guard is not None else None)
         return dict(
             id=self.id, t=round(self.t, 3), wait_ms=wait,
             prompt_tokens=num(u and int(u.prompt_tokens)), cached_tokens=num(u and int(u.cached_tokens)),
@@ -350,7 +354,7 @@ class RequestRecord:
             prefill_ms=num(u and round(float(u.prefill_ms), 1)), gen_ms=num(u and round(float(u.gen_ms), 1)),
             completion_tokens=num(u and int(u.completion_tokens)), reasoning_tokens=num(u and int(u.reasoning_tokens)),
             total_ms=round((time.monotonic() - self._t0) * 1000.0, 1), status=status, finish=num(u and u.finish),
-            stream=bool(stream), conv_cache=cc,
+            stream=bool(stream), conv_cache=cc, ttft_ms=ttft, loop_guard=guard,
         )
 
     def emit(self, status: str, conv_cache_status: Optional[dict], *, stream: bool) -> None:
