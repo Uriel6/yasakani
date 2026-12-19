@@ -15,6 +15,7 @@ from tests.test_qwen4_loop_pkg import _MockQwen4LoopDll
 from yasakani import cli
 from yasakani import qwen4_native as qnat
 
+
 class _HiddenDll(_MockQwen4LoopDll):
     def __init__(self, *, flagged: bool = True):
         self.flagged = flagged
@@ -22,6 +23,9 @@ class _HiddenDll(_MockQwen4LoopDll):
 
     def _bind(self):
         super()._bind()
+        # Return stable addresses, not a new bytes object on every ctypes callback.
+        self._reg("yskn_q4_build_info", C.c_void_p, [], lambda: C.addressof(self._build_info))
+        self._reg("yskn_q4_last_error", C.c_void_p, [], lambda: C.addressof(self._last_err))
         if self.flagged:
             self._build_info = C.create_string_buffer(self._build_info.value + b";prefill_hidden=1")
 
@@ -54,6 +58,53 @@ class TestPrefillHidden(unittest.TestCase):
                 self.assertFalse(eng.supports_prefill_hidden)
                 with self.assertRaises(qnat.Qwen4Error):
                     eng.prefill_hidden([1])
+
+
+class _PointerDll(_HiddenDll):
+    def _bind(self) -> None:
+        super()._bind()
+        if self.flagged:
+            self._build_info = C.create_string_buffer(self._build_info.value + b";prefill_pointer=1")
+
+        def capture(handle, ids, count, spans, n_spans, out, capacity):
+            if count != 7 or n_spans != 2 or capacity != 160 * 4 * 2:
+                return qnat.STATUS_ERR_INVALID_ARG
+            if spans[2] < spans[1]:
+                return qnat.STATUS_ERR_INVALID_ARG
+            for i in range(capacity):
+                out[i] = float(ids[spans[0] + i % 2] + i)
+            return qnat.STATUS_OK
+
+        self._reg("yskn_qwen4_prefill_pointer", C.c_int32,
+                  [C.c_void_p, C.POINTER(C.c_int32), C.c_int32, C.POINTER(C.c_int32),
+                   C.c_int32, C.POINTER(C.c_float), C.c_int32], capture)
+
+
+class TestPrefillPointer(unittest.TestCase):
+    def test_stub_does_not_enable_extraction(self) -> None:
+        lib = qnat.Qwen4NativeLib(cdll=_PointerDll(flagged=False))
+        with qnat.Qwen4Engine("m.yskn", "p.ple4", lib=lib) as engine:
+            self.assertFalse(engine.supports_clef_pointer)
+            with self.assertRaises(qnat.Qwen4Error):
+                engine.clef_pointer_scores([1, 2, 3, 4, 5, 6, 7], [[1, 3], [3, 7]])
+
+    def test_pointer_scores_use_source_span_and_discard_generation_state(self) -> None:
+        lib = qnat.Qwen4NativeLib(cdll=_PointerDll())
+        with qnat.Qwen4Engine("m.yskn", "p.ple4", lib=lib) as engine:
+            engine.prefill([11])
+            scores = engine.clef_pointer_scores([0, 8, 9, 2, 3, 4, 5], [[1, 3], [3, 7]])
+            self.assertEqual(scores.shape, (160, 1, 4, 2))
+            np.testing.assert_array_equal(scores[-1, 0, -1], [1286, 1288])
+            self.assertEqual(engine.fed_ids, ())
+
+    def test_failed_pointer_call_allows_new_prefill(self) -> None:
+        lib = qnat.Qwen4NativeLib(cdll=_PointerDll())
+        with qnat.Qwen4Engine("m.yskn", "p.ple4", lib=lib) as engine:
+            engine.prefill([11])
+            with self.assertRaisesRegex(qnat.Qwen4Error, "yskn_qwen4_prefill_pointer"):
+                engine.clef_pointer_scores([0, 8, 9, 2, 3, 4, 5], [[1, 3], [2, 6]])
+            engine.prefill([12])
+            self.assertEqual(engine.fed_ids, (12,))
 
 
 @unittest.skipUnless(all(importlib.util.find_spec(p) for p in ("torch", "safetensors")), "needs torch and safetensors")

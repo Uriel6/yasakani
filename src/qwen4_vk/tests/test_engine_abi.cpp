@@ -797,6 +797,7 @@ void test_all_abi_symbols_and_build_info() {
       reinterpret_cast<const void*>(&yskn_q4_reset),
       reinterpret_cast<const void*>(&yskn_q4_prefill),
       reinterpret_cast<const void*>(&yskn_q4_prefill_hidden),
+      reinterpret_cast<const void*>(&yskn_qwen4_prefill_pointer),
       reinterpret_cast<const void*>(&yskn_q4_step),
       reinterpret_cast<const void*>(&yskn_q4_step_draft),
       reinterpret_cast<const void*>(&yskn_q4_get_logits),
@@ -850,6 +851,7 @@ void test_all_abi_symbols_and_build_info() {
   CHECK(bi.find("cast=1") != std::string::npos);
   CHECK(bi.find("loop_q4=1") != std::string::npos);
   CHECK(bi.find("prefill_hidden=1") != std::string::npos);
+  CHECK(bi.find("prefill_pointer=1") != std::string::npos);
 
   // NULL handle defaults
   CHECK(yskn_q4_kv_bytes_per_tok(nullptr) == YSKN_Q4_ROTG4_TOTAL_BYTES);
@@ -931,6 +933,18 @@ void test_core_engine_state_suppress_spec_steer_multimodal() {
   // 2. Multi-chunk prefill (> kTmax=64) exercises chunking + GDN chunk32 WY
   std::vector<int32_t> long_prompt(70);
   for (int i = 0; i < 70; ++i) long_prompt[static_cast<size_t>(i)] = (i * 5 + 3) % g_mock.mock_vocab;
+  // Reject malformed requests before any chunk runs. The small mock model
+  // also lacks the ten QSA layers required for an otherwise valid request.
+  const int32_t spans[] = {1, 3, 62, 66, 66, 70};
+  const int32_t overlap[] = {1, 3, 62, 66, 65, 69};
+  float scores[160 * 2 * 4 * 2] = {};
+  CHECK(yskn_qwen4_prefill_pointer(e, long_prompt.data(), 70, spans, 3, scores, 2559) == YSKN_Q4_ERR_INVALID_ARG);
+  CHECK(std::strstr(yskn_q4_last_error(), "buffer too small"));
+  CHECK(yskn_qwen4_prefill_pointer(e, long_prompt.data(), 70, overlap, 3, scores, 2560) == YSKN_Q4_ERR_INVALID_ARG);
+  CHECK(std::strstr(yskn_q4_last_error(), "ordered"));
+  CHECK(yskn_qwen4_prefill_pointer(e, long_prompt.data(), 70, spans, 3, scores, 2560) == YSKN_Q4_ERR_INVALID_ARG);
+  CHECK(std::strstr(yskn_q4_last_error(), "ten full-attention layers"));
+  CHECK(yskn_q4_position(e) == 0);
   int32_t next_tok = -1;
   CHECK(yskn_q4_prefill(e, long_prompt.data(), 70, &next_tok) == YSKN_Q4_OK);
   CHECK(yskn_q4_position(e) == 70);
