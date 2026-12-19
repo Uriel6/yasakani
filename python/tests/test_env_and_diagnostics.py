@@ -154,7 +154,7 @@ class EnvConfigUnificationTests(unittest.TestCase):
                 "YASAKANI_QWEN4_DLL": "C:/legacy/yskn_qwen4.dll",
             },
         )
-        self.assertEqual(os.path.normcase(str(cands[0])), os.path.normcase(os.path.abspath("C:/canon/yskn_qwen4.dll")))
+        self.assertEqual(str(cands[0]).replace("\\", "/").lower(), "c:/canon/yskn_qwen4.dll")
         self.assertTrue(
             qwen4_native._is_rocm_environment({"YSKN_ROCM_SMI": "/opt/rocm/bin/rocm-smi"}, plat="linux")
         )
