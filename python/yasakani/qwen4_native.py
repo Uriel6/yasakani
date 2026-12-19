@@ -78,6 +78,10 @@ except ImportError:
 class Qwen4Error(_BaseError):
     """Engine or C ABI error raised by the Qwen4 native runtime."""
 
+    def __init__(self, message: str, *, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
+
 
 # ---- Constants matching qwen4_capi.h --------------------------------------------------------------------------------
 ABI_VERSION = 1
@@ -969,13 +973,15 @@ class Qwen4Engine:
 
     def _check(self, rc: int, op: str, *, recover: bool = False) -> None:
         if rc != STATUS_OK:
-            # A failed native call leaves a state that keep_after_disconnect will not keep.  The exception: step_draft refused
-            # because the cancel flag was already set (qwen4_capi.cpp checks it before the round and changes nothing).
-            if not (rc == STATUS_ERR_CANCELLED and op == "yskn_q4_step_draft"):
+            # A pre-entry cancellation and a missing frontier both refuse the operation
+            # before touching native state. Neither clears a pre-existing failure.
+            cancelled_before_entry = rc == STATUS_ERR_CANCELLED and op == "yskn_q4_step_draft"
+            missing_frontier = rc == STATUS_ERR_UNSUPPORTED and op == "yskn_q4_get_logits"
+            if not (cancelled_before_entry or missing_frontier):
                 self._doubtful = True
             detail = self.lib.last_error()
             msg = f"{op} failed (code {rc})" + (f": {detail}" if detail else "")
-            error = Qwen4Error(msg)
+            error = Qwen4Error(msg, status=rc)
             if recover:
                 self._reset_after_error(error)
             raise error
@@ -1726,7 +1732,16 @@ class Qwen4Engine:
         k = len(cand.tokens)
         if k == len(ids):
             if self._last_pred is None or (self._suppress_set and int(self._last_pred) in self._suppress_set):
-                lg = self.get_logits(copy=False)
+                try:
+                    lg = self.get_logits(copy=False)
+                except Qwen4Error as ex:
+                    if ex.status != STATUS_ERR_UNSUPPORTED:
+                        raise
+                    k -= 1
+                    if not self.truncate(k):
+                        self.reset()
+                        k = 0
+                    return self.prefill(ids[k:]), k
                 self._last_pred = int(np.argmax(lg))
             cache.stats["exact_hits"] += 1
             return int(self._last_pred), k
@@ -1736,7 +1751,7 @@ class Qwen4Engine:
         """After a request whose client went away: True when the conversation held now can stay in the engine for the next
         request (which then continues it, rolls it back or saves it like any other), False when the caller must reset.
 
-        It stays only when it is text, no native call failed since the last reset or restore (``_doubtful``), the native
+        It stays only when it is text, no call left state in doubt since the last reset or restore (``_doubtful``), the native
         position equals the tokens read (``_fed_ids``) and ``yskn_q4_truncate`` to the current position succeeds: that call
         clears the native cancel flag without changing the state, and the position is read again after it.  Every native call
         that changes the state either completes (and ``_fed_ids`` follows it) or fails (``_doubtful``, and usually
@@ -1789,7 +1804,10 @@ class Qwen4Engine:
             return True
 
     def get_logits(self, *, copy: bool = True) -> np.ndarray:
-        """Retrieve FP32 logits ``[vocab_size]`` for the most recent prefill/step."""
+        """Retrieve FP32 logits ``[vocab_size]`` for the current frontier.
+
+        Raises :class:`Qwen4Error` with ``STATUS_ERR_UNSUPPORTED`` when the state has no logits.
+        """
         with self._lock:
             self._need_open()
             rc = int(self._f["yskn_q4_get_logits"](self._handle, _f32_ptr(self._logits_buf), int(self.vocab_size)))
