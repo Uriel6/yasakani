@@ -1,4 +1,8 @@
-"""Compare CUDA prefill to explicit aligned chunks on the same tokens."""
+"""Compare CUDA prefill to explicit aligned chunks on the same tokens.
+
+Set YSKN_Q4_GDN_ALIGN_TAIL=1 before launch to request aligned tails.
+The default schedule can fail this bitwise comparison.
+"""
 import argparse
 import hashlib
 import json
