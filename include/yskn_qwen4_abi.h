@@ -148,6 +148,32 @@ YSKN_Q4_API int32_t         yskn_q4_prefill(yskn_q4_engine* e,
                                             int32_t n_ids,
                                             int32_t* out_next_tok);
 
+/* As `yskn_q4_prefill`, and also writes every token's final hidden state (the FP32 lm_head input,
+   `[n_ids, hidden_size]` row-major) into `out_hidden`, which holds `out_capacity` floats.
+   The resulting position may not exceed 16384 tokens.
+   Check `prefill_hidden=1` in `yskn_q4_build_info` before use. */
+YSKN_Q4_API int32_t         yskn_q4_prefill_hidden(yskn_q4_engine* e,
+                                                   const int32_t* ids,
+                                                   int32_t n_ids,
+                                                   float* out_hidden,
+                                                   int64_t out_capacity,
+                                                   int32_t* out_next_tok);
+
+/* Clef: one prefill from the current position. Check `prefill_pointer=1` in
+   `yskn_q4_build_info` before use. `spans` is [n_spans, 2] in
+   half-open offsets relative to ids: nonempty source, then 1..32 ordered,
+   nonoverlapping four-token query spans. Context <= 16384; source length S
+   times field count F = n_spans - 1 must be <= 32768. `out_floats` is capacity
+   in floats. Writes dense pre-softmax Q.K/16, row-major [160, F, 4, S],
+   with 16 consecutive query heads for each layer 3, 7, ..., 39. */
+YSKN_Q4_API int32_t         yskn_qwen4_prefill_pointer(yskn_q4_engine* engine,
+                                                       const int32_t* ids,
+                                                       int32_t n_tokens,
+                                                       const int32_t* spans,
+                                                       int32_t n_spans,
+                                                       float* out,
+                                                       int32_t out_floats);
+
 /* Advance the engine by 1 token (`tok_id`), optionally launching CUDA Graph (`use_graph != 0`).
    Writes greedy argmax next token to `*out_next_tok` (if non-NULL) and updates logits buffer. */
 YSKN_Q4_API int32_t         yskn_q4_step(yskn_q4_engine* e,

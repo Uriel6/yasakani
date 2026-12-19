@@ -219,6 +219,9 @@ void launch_q4_gdn_m1_fused_q8_hip(
 #endif
 
 // ---- Qwen Sparse Attention + Indexer + RotG4-256 (`q4_qsa_rotg4.cu`) ----
+void launch_q4_qsa_pointer(const float* q, const uint16_t* k_bf16, Q4RotG4Layer rotg4, int max_ctx,
+                           int source, int width, int taps, int taps_per_head, float* scores, cudaStream_t s);
+
 struct Q4QsaRingSnapshot {
   int32_t* tags = nullptr;
   uint16_t* keys = nullptr;
@@ -260,6 +263,15 @@ void launch_q4_qsa_rotg4_snap_all(const Q4QsaVerifyMeta* d_metas, const int32_t*
                                   int n_qsa, cudaStream_t s, int ver_max = 8);
 void launch_q4_qsa_restore_all(const Q4QsaVerifyMeta* d_metas, const int32_t* d_pos0,
                                const int32_t* d_n_commit, int n_qsa, cudaStream_t s, int ver_max = 8);
+
+// A zero-based position sees pos + 1 tokens, including the current token.
+__host__ __device__ inline constexpr bool q4_qsa_is_sparse(int pos) {
+  return pos >= 2051;
+}
+
+static_assert(!q4_qsa_is_sparse(2050));
+static_assert(q4_qsa_is_sparse(2051));
+static_assert(q4_qsa_is_sparse(2052));
 
 void launch_q4_qsa_index_select(
     const float* iq, const uint8_t* idx_kp_fp8, const float* idx_kp_sc,

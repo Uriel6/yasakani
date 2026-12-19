@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1416,6 +1417,11 @@ inline bool q4_state_take_host(const HybridSpecController& live, const void* blo
   return true;
 }
 
+// state_restore refuses the blob (damaged, another load, other settings): nothing of the live state was written.
+struct Q4StateRefused : std::runtime_error { using std::runtime_error::runtime_error; };
+// save / restore asked where it cannot run (position 0, multimodal state, buffer too small).
+struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_error; };
+
 }  // namespace yskn_q4
 
 #ifndef YSKN_Q4_HYBRID_LOOKUP_ONLY
@@ -1575,11 +1581,6 @@ struct LayerChecksum {
   float head4[4] = {};
 };
 
-// state_restore refuses the blob (damaged, another load, other settings): nothing of the live state was written.
-struct Q4StateRefused : std::runtime_error { using std::runtime_error::runtime_error; };
-// save / restore asked where it cannot run (position 0, multimodal state, buffer too small).
-struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_error; };
-
 struct SpecRoundResult {
   int n_tokens = 0;    // Total emitted tokens written to out_tokens (1..8)
   int n_drafted = 0;   // Draft tokens proposed (7 for DFlash2, 0 if disabled)
@@ -1608,6 +1609,7 @@ class EngineQwen4 {
   void add_steer(const std::string& steer_spec);
   void clear_steer();
   int steer_count() const noexcept { return steer_.count(); }
+  size_t steer_vram_bytes() const noexcept { return steer_.vram_bytes(); }
   void steer_stats(uint64_t* out_fired, uint64_t* out_total) const { steer_.stats(out_fired, out_total, st_); }
   void steer_reset_stats() { steer_.reset_stats(st_); }
   bool has_vision() const { return vision_ && vision_->is_loaded(); }
@@ -1627,7 +1629,10 @@ class EngineQwen4 {
   void reset();
   void truncate_history(int new_pos);
   bool truncate(int32_t new_pos);
-  int32_t prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk = nullptr);
+  int32_t prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk = nullptr,
+                  float* out_hidden = nullptr);
+  void prefill_pointer(const int32_t* ids, int n_tokens, const int32_t* spans, int n_spans,
+                       float* out, int out_floats);
   int32_t decode_one(int32_t tok_id, bool use_graph = true, bool update_draft = true);
   SpecRoundResult decode_speculative_round(
       int32_t frontier_tok, int max_draft,
@@ -1644,6 +1649,8 @@ class EngineQwen4 {
   void verify_batch_logits(const int32_t* tokens, int32_t n,
                            float* logits_out, int32_t* argmax_out,
                            float* top1_val_out);
+  void verify_stage_m8(const int32_t* ids, int M, float* out_logits_opt, int32_t* out_argmax);
+  void verify_commit_m8(int n_commit);
   const HybridLookupStats& hybrid_lookup_stats() const { return hybrid_.stats(); }
   void print_hybrid_lookup_stats() const { hybrid_.print_stats(stdout); }
 
@@ -1758,6 +1765,9 @@ class EngineQwen4 {
                       bool allow_sh_overlap = true);
   Q4QsaRingSnapshot qsa_ring_snapshot(size_t qsa_idx) const;
   void ensure_verify_buffers();
+  void verify_stage_m8_impl(const int32_t* tokens, int32_t n,
+                            float* logits_out, int32_t* argmax_out,
+                            float* top1_val_out);
   void ensure_spec_sampling_host_buf();
   void apply_suppress_host(float* logits) const noexcept;
   int32_t argmax_unmasked_host(const float* logits) const noexcept;
@@ -1771,8 +1781,15 @@ class EngineQwen4 {
   void destroy_graph();
   void release_resources() noexcept;
   void sync_streams_quiescent();
+  struct PointerCapture {
+    const int32_t* spans;
+    int fields, start_pos;
+    float* scores;
+  };
+  const PointerCapture* pointer_capture_ = nullptr;
   int32_t prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk,
-                           bool capture_prompt_ckpt, bool compute_logits = true);
+                           bool capture_prompt_ckpt, float* out_hidden = nullptr,
+                           bool compute_logits = true);
   void build_ple_host(const int32_t* ids, int T, int32_t ctx_prev2, int32_t ctx_prev1,
                       float* dst_f32, uint16_t* dst_h) const;
   void upload_ple_host_async(int T, const float* src_f32, const uint16_t* src_h);
@@ -2013,6 +2030,10 @@ class EngineQwen4 {
 
   cudaGraphExec_t commit_graph_ = nullptr;  // single device-parameterized parallel (target || dflash_kv) DAG!
 
+  bool staged_verify_active_ = false;
+  int staged_verify_pos0_ = 0;
+  int staged_verify_M_ = 0;
+  int32_t staged_verify_ids8_[8] = {};
   bool rdna4_counted_ = false;
   // 4-slot lightweight host-pinned non-KV recurrent checkpoint ring (slots 0..2: prompt boundaries; slot 3: rolling/pre-commit)
   std::array<RecurrentCheckpointSlot, kQ4CkptTotalSlots> ckpt_slots_{};

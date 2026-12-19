@@ -1461,7 +1461,9 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
   const int pos0 = q4_ldca_i32(d_pos0);
   const int pos = pos0 + t;
   const int T = gridDim.z;
-  const int n_kv = sel_idx ? 2051 : (pos + 1);
+  // A captured sparse-capable block can still contain dense rows.
+  const int32_t* sel_t = (sel_idx && q4_qsa_is_sparse(pos)) ? sel_idx + size_t(t) * 2051 : nullptr;
+  const int n_kv = sel_t ? 2051 : (pos + 1);
   const int chunk = (n_kv + n_splits - 1) / n_splits;
   const int j0 = sp * chunk;
   const int j1 = min(n_kv, j0 + chunk);
@@ -1472,7 +1474,6 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
   const float qr[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
 
   const size_t kv_base = size_t(kvh) * max_ctx;
-  const int32_t* sel_t = sel_idx ? (sel_idx + size_t(t) * 2051) : nullptr;
 #if defined(YSKN_HIP_RDNA4)
   const float r_lut_g4 = R4_G4[lane & 15];
   const float r_lut_m4 = R4_M4[lane & 15];
@@ -3096,7 +3097,47 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_wmma(
 #endif
 }
 
+// One warp per (query head, tap, source token), before index selection or softmax.
+// Both cache modes use the same Q/K representation as split attention.
+__global__ void k_qsa_pointer(const float* q, const uint16_t* k_bf16, Q4RotG4Layer rotg4, int max_ctx,
+                              int source, int width, int taps_per_head, float* scores) {
+  const int col = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (col >= width) return;
+  const int lane = threadIdx.x & 31;
+  const int head = blockIdx.y, tap = blockIdx.z;
+  const int kh = head / 8;
+  const int pos = source + col;
+  const size_t idx = size_t(kh) * max_ctx + pos;
+  const int slot = pos & Q4RotG4Layer::kRingMask;
+  uint4 k;
+  if (!rotg4.enabled) {
+    k = q4_ldca_u4(reinterpret_cast<const uint4*>(k_bf16 + idx * 256) + lane);
+  } else if (pos < Q4RotG4Layer::kSinks) {
+    k = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.ksink + (kh * Q4RotG4Layer::kSinks + pos) * 256) + lane);
+  } else if (rotg4.rtag[slot] == pos + 1) {
+    k = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.kring + (kh * Q4RotG4Layer::kRing + slot) * 256) + lane);
+  } else {
+    k = rotg4_decode_8_bf16(rotg4.kp + idx * 128, rotg4.ks[idx], lane);
+  }
+  const float* v = q + (tap * 16 + head) * 256 + lane * 8;
+  const uint32_t pairs[] = {k.x, k.y, k.z, k.w};
+  float dot = 0.0f;
+  #pragma unroll
+  for (int i = 3; i >= 0; --i) {
+    dot = fmaf(__uint_as_float(pairs[i] & 0xffff0000u), v[2 * i + 1], dot);
+    dot = fmaf(__uint_as_float(pairs[i] << 16), v[2 * i], dot);
+  }
+  const float affinity = q4_warp_sum(dot) * 0.0625f;
+  if (lane == 0) scores[(head * taps_per_head + tap) * width + col] = affinity;
+}
+
 }  // namespace
+
+void launch_q4_qsa_pointer(const float* q, const uint16_t* k_bf16, Q4RotG4Layer rotg4, int max_ctx,
+                           int source, int width, int taps, int taps_per_head, float* scores, cudaStream_t s) {
+  k_qsa_pointer<<<dim3((width + 7) / 8, 16, taps), 256, 0, s>>>(
+      q, k_bf16, rotg4, max_ctx, source, width, taps_per_head, scores);
+}
 
 void launch_q4_qsa_prep(
     const float* qkv_idx, const float* q_norm_1p, const float* k_norm_1p,
