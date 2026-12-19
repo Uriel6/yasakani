@@ -52,8 +52,9 @@ a seed and `top_k` from 1 to 64. No image, tool, multi-slot or conversation-cach
 
 ## Compare
 
-Compile the unmodified reference separately. Give both engines the same freshly started process per run.
-Use the official benchmark executable, not the candidate's own speed counter:
+Compile the unmodified reference separately. Start a fresh process for each engine and run.
+The official benchmark uses the generated count and decode time each engine reports. For a separate
+cross-check, count the returned token IDs and time the stream from the first token to the end.
 
 ```sh
 cmake -S "$CORE" -B build-reference -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -108,6 +109,7 @@ IDs including EOS. All 11,347 matched: conversation 1,200, structured 7,447, pro
 question 143, an independent repeated-record task 1,443 and a three-token limit 3. Those timings are not in
 the table. This is a differential check, not a general accuracy evaluation.
 
-The upstream `mistral5_kernels_parity` and YASAKANI host window and hybrid-state tests passed. The host tests
-also ran with ASan and UBSan for the new verifier. CPU CI (`--full --require-v2-abi`) passed 1,612 tests with
-325 skipped. The separate, pre-existing Qwen4 LNORD differential result is documented [here](QWEN4_EXPERT_CACHE.md).
+The upstream `mistral5_kernels_parity` and YASAKANI host window and hybrid-state tests passed. The new host
+window test also passed with ASan and UBSan. CPU CI (`--full --require-v2-abi`) passed 1,612 tests with
+325 skipped. Separately, `test_q4_lnord_differential` on the unmodified base `f599f2b` reported five
+M=1 versus M=8 router and shared-path differences on this GPU. No Qwen4 code or tolerance is changed here.
