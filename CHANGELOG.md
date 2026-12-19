@@ -6,7 +6,7 @@ English index of YASAKANI release milestones. For complete per-release notes, ch
 
 [Release](https://github.com/yasakani-dev/yasakani/releases/tag/v0.7.7) · [EN](docs/RELEASE_NOTES.md) · [JA](docs/RELEASE_NOTES.ja.md)
 
-Architecture v2 control-plane upgrades, six integrated community PRs, and README streamlining. Existing downloaded model folders require no re-download. For final DLL byte sizes and SHA-256 checksums, see the GitHub release page and `SHA256SUMS.txt`.
+Architecture v2 control-plane upgrades, seven integrated community PRs, and README streamlining. Existing downloaded model folders require no re-download. For final DLL byte sizes and SHA-256 checksums, see the GitHub release page and `SHA256SUMS.txt`.
 
 ### Integrated PRs
 
@@ -14,6 +14,7 @@ Architecture v2 control-plane upgrades, six integrated community PRs, and README
 - **Qwen4 Frontier Logit Validity Across Rollback & Restore** ([PR #115](https://github.com/yasakani-dev/yasakani/pull/115), `@eliask`): Tracks whether Qwen4 frontier logits remain valid across `yskn_q4_truncate` rollback and ConvCache save/restore so conversations are retained safely when logits are unavailable.
 - **Per-Row Dense/Sparse QSA Verification Boundary** ([PR #118](https://github.com/yasakani-dev/yasakani/pull/118), `@eliask`): Selects the dense or sparse QSA attention regime per verification row (matching pipelined PLE chunk prediction) and adds a CUDA boundary regression test (`src/qwen4/tests/test_q4_qsa_boundary_cuda.cu`).
 - **Opt-In Vulkan `mtmd` Vision Backend for Qwen4** ([PR #120](https://github.com/yasakani-dev/yasakani/pull/120), `@xxPetrouchkaxx`): Adds `--vision-backend vk-mtmd` (`python/yasakani/qwen4_vision_vk.py`) to run Qwen4's `mmproj` projector on a user-supplied Vulkan build of `llama.cpp` (`mtmd` + `ggml-vulkan`, 0 MB vision VRAM on the main NVIDIA GPU). Default remains `cuda`.
+- **Opt-In Mistral 5 Nano Linux Target (`yskn_nano`)** ([PR #124](https://github.com/yasakani-dev/yasakani/pull/124), `@audreyt`; [docs/MISTRAL5_NANO.md](docs/MISTRAL5_NANO.md)): Adds an optional standalone single-stream Linux CUDA executable (`-DYSKN_MISTRAL5_CORE=<Basalt v0.9.0>`, off by default) pairing Qwen4's `PromptNgramLookup` with a per-request periodic-record alignment proposer (`src/mistral5/window.hpp`, host test `src/mistral5/tests/test_window.cpp` verified under ASan/UBSan). Zero effect on Windows DLLs, Python server, or default builds; live Basalt/Mistral-5-Nano GPU execution is contributor-verified only.
 
 ### Architecture v2 Control-Plane Upgrades (L1 / L2 / L3)
 
