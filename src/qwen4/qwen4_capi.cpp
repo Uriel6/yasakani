@@ -3,6 +3,7 @@
 // YASAKANI Qwen4-35B-A3B C99 ABI Implementation (`yskn_qwen4.dll`)
 #include "yskn_qwen4_abi.h"
 #include "engine_qwen4.hpp"
+#include "q4_logit_readout.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -235,6 +236,11 @@ YSKN_Q4_API int32_t yskn_q4_step_draft(yskn_q4_engine* e,
   }
 }
 
+static int32_t frontier_logits_unavailable() {
+  return set_err(YSKN_Q4_ERR_UNSUPPORTED,
+                 "Frontier logits are unavailable at the current position. Run a forward pass first.");
+}
+
 YSKN_Q4_API int32_t yskn_q4_get_logits(yskn_q4_engine* e,
                                        float* out_logits,
                                        int32_t vocab_size) {
@@ -243,13 +249,47 @@ YSKN_Q4_API int32_t yskn_q4_get_logits(yskn_q4_engine* e,
     return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid get_logits arguments");
   }
   try {
-    cudaSetDevice(e->device);
+    const cudaError_t status = cudaSetDevice(e->device);
+    if (status != cudaSuccess) return set_err(YSKN_Q4_ERR_CUDA, cudaGetErrorString(status));
     std::vector<float> tmp;
-    if (!e->eng->get_logits(tmp)) {
-      return set_err(YSKN_Q4_ERR_UNSUPPORTED,
-                     "Frontier logits are unavailable at the current position. Run a forward pass first.");
-    }
+    if (!e->eng->get_logits(tmp)) return frontier_logits_unavailable();
     std::memcpy(out_logits, tmp.data(), size_t(e->eng->vocab_size()) * sizeof(float));
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_get_selected_logits(yskn_q4_engine* e,
+                                               const int32_t* token_ids,
+                                               int32_t n_tokens,
+                                               float* out_logits) {
+  clear_err();
+  if (!e || !e->eng || !yskn_q4::valid_selected_logits_args(e->eng->vocab_size(), token_ids, n_tokens, out_logits)) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid get_selected_logits arguments");
+  }
+  try {
+    const cudaError_t status = cudaSetDevice(e->device);
+    if (status != cudaSuccess) return set_err(YSKN_Q4_ERR_CUDA, cudaGetErrorString(status));
+    if (!e->eng->get_selected_logits(token_ids, n_tokens, out_logits)) return frontier_logits_unavailable();
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_get_topk_logits(yskn_q4_engine* e,
+                                           int32_t k,
+                                           int32_t* out_ids,
+                                           float* out_vals) {
+  clear_err();
+  if (!e || !e->eng || !yskn_q4::valid_topk_logits_args(e->eng->vocab_size(), k, out_ids, out_vals)) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid get_topk_logits arguments");
+  }
+  try {
+    const cudaError_t status = cudaSetDevice(e->device);
+    if (status != cudaSuccess) return set_err(YSKN_Q4_ERR_CUDA, cudaGetErrorString(status));
+    if (!e->eng->get_topk_logits(k, out_ids, out_vals)) return frontier_logits_unavailable();
     return YSKN_Q4_OK;
   } catch (const std::exception& ex) {
     return map_exception(ex);

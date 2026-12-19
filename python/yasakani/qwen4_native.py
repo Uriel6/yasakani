@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes as C
 import math
+import operator
 import os
 import sys
 import threading
@@ -416,6 +417,11 @@ SUPPRESS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_set_suppress": ([P, C.POINTER(I32), I32], I32),
 }
 
+LOGIT_READOUT_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_get_selected_logits": ([P, C.POINTER(I32), I32, C.POINTER(F32)], I32),
+    "yskn_q4_get_topk_logits": ([P, I32, C.POINTER(I32), C.POINTER(F32)], I32),
+}
+
 CLEF_SIGNATURES: Dict[str, Tuple[list[Any], Any]] = {
     "yskn_q4_prefill_hidden": ([P, C.POINTER(I32), I32, C.POINTER(F32), I64, C.POINTER(I32)], I32),
     "yskn_qwen4_prefill_pointer": ([P, C.POINTER(I32), I32, C.POINTER(I32), I32, C.POINTER(F32), I32], I32),
@@ -711,6 +717,7 @@ class Qwen4NativeLib:
             STEER_STATS_SIGNATURES,
             STEER_TEST_SIGNATURES,
             SUPPRESS_SIGNATURES,
+            LOGIT_READOUT_SIGNATURES,
             VERIFY_SIGNATURES,
             CLEF_SIGNATURES,
         ):
@@ -1038,7 +1045,9 @@ class Qwen4Engine:
             # A pre-entry cancellation and a missing frontier both refuse the operation
             # before touching native state. Neither clears a pre-existing failure.
             cancelled_before_entry = rc == STATUS_ERR_CANCELLED and op == "yskn_q4_step_draft"
-            missing_frontier = rc == STATUS_ERR_UNSUPPORTED and op == "yskn_q4_get_logits"
+            missing_frontier = rc == STATUS_ERR_UNSUPPORTED and op in (
+                "yskn_q4_get_logits", "yskn_q4_get_selected_logits", "yskn_q4_get_topk_logits",
+            )
             if not (cancelled_before_entry or missing_frontier):
                 self._doubtful = True
             detail = self.lib.last_error()
@@ -1881,6 +1890,53 @@ class Qwen4Engine:
             if self._suppress_arr is not None:
                 self._logits_buf[self._suppress_arr] = -np.inf
             return self._logits_buf.copy() if copy else self._logits_buf
+
+    def get_selected_logits(self, token_ids: Sequence[int] | np.ndarray) -> np.ndarray:
+        """Return raw FP32 frontier logits in input order, including repeated IDs.
+
+        Pass 1 to ``vocab_size`` integer IDs. Raises `Qwen4Error` with
+        ``STATUS_ERR_UNSUPPORTED`` when the state has no logits.
+        """
+        with self._lock:
+            self._need_open()
+            op = "yskn_q4_get_selected_logits"
+            fn = self._f.get(op)
+            if fn is None:
+                raise Qwen4Error(f"loaded yskn_qwen4 library does not export {op}")
+            ids = np.asarray(token_ids)
+            if ids.ndim != 1 or not 1 <= ids.size <= self.vocab_size or ids.dtype.kind not in "iu":
+                raise Qwen4Error("token_ids must be a nonempty 1-D integer array with at most vocab_size entries")
+            if np.any(ids < 0) or np.any(ids >= self.vocab_size):
+                raise Qwen4Error(f"token IDs must be in [0, {self.vocab_size})")
+            ids = np.ascontiguousarray(ids, dtype=np.int32)
+            values = np.empty(ids.size, dtype=np.float32)
+            self._check(int(fn(self._handle, _i32_ptr(ids), ids.size, _f32_ptr(values))), op)
+            return values
+
+    def get_topk_logits(self, k: int) -> Tuple[np.ndarray, np.ndarray]:
+        """Return ``(token_ids, logits)`` as int32 and FP32 arrays from the current frontier.
+
+        Pass 1 to ``min(vocab_size, 64)``. Raw logits sort descending, with NaNs last
+        and ties resolved by ascending token ID. Raises `Qwen4Error` with
+        ``STATUS_ERR_UNSUPPORTED`` when the state has no logits.
+        """
+        with self._lock:
+            self._need_open()
+            op = "yskn_q4_get_topk_logits"
+            fn = self._f.get(op)
+            if fn is None:
+                raise Qwen4Error(f"loaded yskn_qwen4 library does not export {op}")
+            try:
+                k = operator.index(k)
+            except TypeError:
+                raise Qwen4Error("k must be an integer") from None
+            limit = min(64, self.vocab_size)
+            if not 1 <= k <= limit:
+                raise Qwen4Error(f"k must be in [1, {limit}]")
+            ids = np.empty(k, dtype=np.int32)
+            values = np.empty(k, dtype=np.float32)
+            self._check(int(fn(self._handle, k, _i32_ptr(ids), _f32_ptr(values))), op)
+            return ids, values
 
     def read_prompt(self, prompt_ids: Sequence[int] | np.ndarray) -> Tuple[int, int]:
         """Load ``prompt_ids`` into the engine, reusing live prefix state whenever possible.
