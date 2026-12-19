@@ -2,6 +2,23 @@
 
 English index of YASAKANI release milestones. For complete per-release notes, checksums, and verification conditions, see [Full release history (English)](docs/RELEASE_NOTES.md), [公開版の更新記録（日本語）](docs/RELEASE_NOTES.ja.md), and [GitHub Releases](https://github.com/yasakani-dev/yasakani/releases).
 
+## [v0.7.8] — December 20, 2026
+
+[Release](https://github.com/yasakani-dev/yasakani/releases/tag/v0.7.8) · [EN](docs/RELEASE_NOTES.md) · [JA](docs/RELEASE_NOTES.ja.md)
+
+Seven integrated community PRs (all opt-in default-OFF or isolated Vulkan shader fixes) plus post-merge hardening. Rebuilds 3-arch `yskn_qwen4.dll` only (`yskn.dll` and `yskn_inkling2.dll` stay byte-identical to `v0.7.7`); existing downloaded model folders require no re-download. Verified in this cycle via CPU/host builds, ASan/LSan/UBSan, ROCm 6.4.1 HIP cross-builds, and full Windows + WSL Python unit suites without developer RTX 5090 live GPU execution.
+
+### Integrated PRs
+
+- **Opt-In On-Demand CUDA VMM KV & Sparse Index Mapping** ([PR #122](https://github.com/yasakani-dev/yasakani/pull/122), `@audreyt`; [python/DYNAMIC_KV.md](python/DYNAMIC_KV.md)): Adds `YSKN_Q4_DYNAMIC_KV=1` (`q4_kv_pages.hpp`, `q4_kv_vmm.hpp`, `yskn_q4_kv_control`) to back RotG4 KV and sparse index pages on demand without moving CUDA Graph virtual addresses (fixed allocator remains default). Post-merge hardening marks cleanup `unmap` failure fatal and preserves `status=-11` in `KvReservationError`.
+- **Opt-In GPU Selected Logits & Top-K Readout for Qwen4** ([PR #137](https://github.com/yasakani-dev/yasakani/pull/137), `@eliask`): Adds `yskn_q4_get_selected_logits` and `yskn_q4_get_topk_logits` (`q4_logit_readout.cu`, `q4_logit_readout.hpp`; `yskn_qwen4_abi.h` now 47 exports, 87 C99 exports including `40 yskn_v2_*`) so logprob/top-k callers avoid copying the full 248K vocabulary to host RAM. Post-merge hardening adds ASan lifecycle stubs and rejects `bool` for `k`.
+- **Opt-In 64-Row GDN Prefill Tail Alignment** ([PR #119](https://github.com/yasakani-dev/yasakani/pull/119), `@eliask`): Adds `YSKN_Q4_GDN_ALIGN_TAIL=1` (`q4_prefill_chunk.hpp`, `test_q4_prefill_chunk.cpp`, `bench/qwen4_qualification/prefill_tail.py`) to align short prefill tails onto the 64-row GDN path for split-invariance checks while leaving default interactive prefill untouched.
+- **Opt-In VRAM-Aware CUDA/Vulkan Vision Auto-Routing** ([PR #127](https://github.com/yasakani-dev/yasakani/pull/127), `@xxPetrouchkaxx`): Adds `--vision-backend auto` with hysteresis, `--vision-cuda-min-free-mib`, and `YSKN_Q4_VISION_FALLBACK_FILE`. Post-merge hardening prevents low-threshold thrashing, resolves Windows NVML from trusted system paths first, routes `nvidia-smi` through `yasakani.gpu.smi_path()`, registers env vars in `env_config.py`, and clears fallback encoders on `auto_unload`.
+- **Opt-In Per-Request HTTP Telemetry Line** ([PR #135](https://github.com/yasakani-dev/yasakani/pull/135), `@Uriel6`, resolves [Issue #134](https://github.com/yasakani-dev/yasakani/issues/134)): Adds `YSKN_REQUEST_LOG=1` (legacy alias `YASAKANI_REQUEST_LOG=1`) emitting one `yasakani-request {json}` timing/count line per chat request to stderr (never prompt text, headers, keys, or client IP). Post-merge hardening registers `YSKN_REQUEST_LOG` in `env_config.py` with proper boolean parsing, wraps all of `emit()` in `try/except`, and records `rejected`/`client_gone` outcomes across parallel paths.
+- **Native Vulkan Qwen4 Shader Correctness Fixes** ([PR #128](https://github.com/yasakani-dev/yasakani/pull/128), [PR #132](https://github.com/yasakani-dev/yasakani/pull/132), `@audreyt`): Separates router softmax subgroup sums (`sv_sum`) from subgroup maxima (`sv`) in `src/qwen4_vk/shaders/moe/moe_router_topk.comp` (`#128`) and rounds CAST norms to BF16 before threshold comparison in `src/qwen4_vk/shaders/steer/steer_cast.comp` (`#132`).
+
+---
+
 ## [v0.7.7] — December 19, 2026
 
 [Release](https://github.com/yasakani-dev/yasakani/releases/tag/v0.7.7) · [EN](docs/RELEASE_NOTES.md) · [JA](docs/RELEASE_NOTES.ja.md)

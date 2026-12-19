@@ -6,16 +6,15 @@
 
 YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B** と **Qwen4-35B-A3B**（および試験的に **Inkling-2 Mini**・**Gemma 4 31B**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップからブラウザーだけで完結でき、チャット・会話分岐・診断テレメトリ・ファイル添付編集をネット接続なしで使えます。Cursor・Cline・Continue・Claude Code などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
 
-* **v0.7.7 の主な更新**：
-  * **ネイティブ Vulkan / CUDA Qwen4 エンジンでの Clef-2 判定＆文字位置抽出（[#104](https://github.com/yasakani-dev/yasakani/pull/104)・[#108](https://github.com/yasakani-dev/yasakani/pull/108)・[#109](https://github.com/yasakani-dev/yasakani/pull/109)・`@audreyt`・[docs/CLEF.md](docs/CLEF.md)）**：`Cloudflare/clef-2` の判定をネイティブ Vulkan 版で提供し（`#104`）、Vulkan 版のポインター親和度取得を追加しました（`#108`、`yskn_qwen4_prefill_pointer`）。さらに CUDA Qwen4 エンジンでも Clef-2 判定と pointer-v2 抽出に対応しています（`#109`、`yskn_qwen4_abi.h` は計 44 シンボル）。
-  * **Qwen4 巻き戻しロジット有効性・検証行ごとの QSA 境界・Vulkan `mtmd` 画像処理（[#115](https://github.com/yasakani-dev/yasakani/pull/115)・[#118](https://github.com/yasakani-dev/yasakani/pull/118)・`@eliask`、[#120](https://github.com/yasakani-dev/yasakani/pull/120)・`@xxPetrouchkaxx`）**：巻き戻しと ConvCache 復元時にフロンティアロジットの有効性を追跡し（`#115`）、検証行ごとの dense/sparse QSA 境界選択と CUDA 回帰テストを追加しました（`#118`）。また任意指定 `--vision-backend vk-mtmd`（`python/yasakani/qwen4_vision_vk.py`）で Qwen4 `mmproj` を利用者用意の Vulkan 版 `llama.cpp` 上で処理でき、主 GPU の画像重み VRAM を 0 MB にできます（既定は `cuda`）。
-  * **Mistral 5 Nano 向けオプトイン Linux ターゲット（[#124](https://github.com/yasakani-dev/yasakani/pull/124)・`@audreyt`・[docs/MISTRAL5_NANO.md](docs/MISTRAL5_NANO.md)）**：`-DYSKN_MISTRAL5_CORE=<Basalt v0.9.0>` を明示指定した時だけビルドされる単一ストリームの実験用 Linux CUDA 実行ファイル `yskn_nano` を追加しました。Qwen4 の `PromptNgramLookup` とリクエスト内完結の反復レコード整列提案（`src/mistral5/window.hpp`）をターゲット検証付きで動かします。既定オフで Windows DLL や Python サーバーには影響しません（Basalt / Mistral 5 Nano 実重み実行は寄稿者報告のみ）。
-  * **Architecture v2 制御面の刷新**：内容アドレス化 DAG `TranscriptStore`（`python/yasakani/transcript_store.py`）と祖先保護エビクション、`yasakani.extensions` 拡張レジストリ（`systemone_ext.py`・`opencc_ext.py`）、`YSKN_*` 標準設定スキーマ（`python/yasakani/env_config.py`・`--dump-config`・認証付き `GET /v1/diagnostics`）を導入しました。統一 `include/yskn_v2_abi.h`（40 シンボル）を全 3 エンジン DLL（`yskn.dll`・`yskn_qwen4.dll`・`yskn_inkling2.dll`）から直接エクスポートし、複数 DLL 対応の `find_v2_library()` を整備しています。
-  * **ASan/LSan 故障注入テスト拡大と README 簡潔化**：全 4 エンジンでホスト故障注入テスト（`mock_cuda_runtime.hpp`・`test_engine35_lifetimes`・`test_gemma4_lifetimes`・`test_qwen4_lifetimes`・`test_ink2_lifetimes`）を拡充し、README を Qwen4-35B-A3B v2 と正直な実機検証マトリクス中心に整理しました。取得済みモデルの再取得は不要です。
+* **v0.7.8 の主な更新**（コミュニティ PR 7 件統合・CPU／ホスト／ASan／クロスビルド検証版。開発者 RTX 5090 実機実行は次回 GPU 検証回へ繰り越し）：
+  * **Qwen4 の任意 CUDA VMM 動的 KV と GPU ロジット抽出（[#122](https://github.com/yasakani-dev/yasakani/pull/122)・`@audreyt`・[python/DYNAMIC_KV.md](python/DYNAMIC_KV.md)、[#137](https://github.com/yasakani-dev/yasakani/pull/137)・`@eliask`）**：CUDA Graph の仮想アドレスを変えずに RotG4 KV と疎インデックスをオンデマンド割当する `YSKN_Q4_DYNAMIC_KV=1`（`yskn_q4_kv_control`）と、指定トークン／上位 K 件ロジットを GPU 側で抽出する `yskn_q4_get_selected_logits`・`yskn_q4_get_topk_logits` を追加しました（`yskn_qwen4_abi.h` は計 47 シンボル、`yskn_v2_*` 40 件を含め 87 C99 シンボル）。
+  * **任意 64 行 GDN 入力末尾整列と Vulkan シェーダー修正（[#119](https://github.com/yasakani-dev/yasakani/pull/119)・`@eliask`、[#128](https://github.com/yasakani-dev/yasakani/pull/128)・[#132](https://github.com/yasakani-dev/yasakani/pull/132)・`@audreyt`）**：短い入力末尾を分割非依存に揃える任意フラグ `YSKN_Q4_GDN_ALIGN_TAIL=1`（`bench/qwen4_qualification/prefill_tail.py`）を追加し、`qwen4_vk` のルーター softmax 合算領域の分離（`#128`）と CAST ノルムの BF16 丸め整合（`#132`）を修正しました。
+  * **空き VRAM 連動の画像自動切替とリクエスト単位テレメトリ（[#127](https://github.com/yasakani-dev/yasakani/pull/127)・`@xxPetrouchkaxx`、[#135](https://github.com/yasakani-dev/yasakani/pull/135)・`@Uriel6`・[#134](https://github.com/yasakani-dev/yasakani/issues/134) 解決）**：空き VRAM とヒステリシスに応じて CUDA／Vulkan `mtmd` 画像処理を切り替える `--vision-backend auto`（`--vision-cuda-min-free-mib`）と、標準エラーに計時・件数のみを 1 行 JSON 出力する任意 `YSKN_REQUEST_LOG=1`（旧名 `YASAKANI_REQUEST_LOG=1`・本文や鍵は一切非記録）を追加しました。
+  * **`yskn_qwen4.dll` のみ再ビルド**：3 世代 Windows 向け `yskn_qwen4.dll`（`sm_86 / sm_89 / sm_120a`＋`compute_89` PTX・cuBLAS / `VCOMP140.DLL` / `nvcuda.dll` 非依存）を更新しました。`yskn.dll` と `yskn_inkling2.dll` は `v0.7.7` と同一バイナリのままで、取得済みモデルの再取得は不要です。
 
 全履歴：[CHANGELOG.md](CHANGELOG.md) · [英語の履歴（Full English history）](docs/RELEASE_NOTES.md) · [日本語履歴](docs/RELEASE_NOTES.ja.md)
 
-**[Windows 版をダウンロード（v0.7.7）](https://github.com/yasakani-dev/yasakani/releases/download/v0.7.7/yasakani-quickstart-0.7.7.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.7.7) · [雑談・質問（Discussions）](https://github.com/yasakani-dev/yasakani/discussions) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.7.7/fast_live_uncut.mp4)
+**[Windows 版をダウンロード（v0.7.8）](https://github.com/yasakani-dev/yasakani/releases/download/v0.7.8/yasakani-quickstart-0.7.8.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.7.8) · [雑談・質問（Discussions）](https://github.com/yasakani-dev/yasakani/discussions) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.7.8/fast_live_uncut.mp4)
 
 <a name="2-つのモデル"></a>
 <a name="必要なもの"></a>
@@ -63,7 +62,7 @@ Qwen4-35B-A3B v2 はホスト RAM 側 PLE サイドカー（`qwen4.ple4` `9.84 G
 
 Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 以上・Visual C++ 2015–2022 ランタイム（x64）・ディスク空き容量約 20 GB を用意します。
 
-1. `yasakani-quickstart-0.7.7.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します（Linux はクローン後に `./START.sh` を実行）。
+1. `yasakani-quickstart-0.7.8.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します（Linux はクローン後に `./START.sh` を実行）。
 2. **`START.cmd`** をダブルクリックします（Linux は `./START.sh`）。すぐにブラウザーのセットアップ画面が開き、GPU の自動診断・6 モデルの視覚選択・ダウンロード進捗・点検バッジまでコマンド入力なしで完結します（従来のコンソールメニューを出す時は `START.cmd --menu`）。
 3. 2 回目以降は `START.cmd` を開くだけでブラウザー画面（`127.0.0.1` のみで動作）が直接立ち上がります。
 
@@ -344,7 +343,7 @@ YASAKANI は重みの圧縮形式と GPU カーネルを一体設計し、編集
 
 <a name="エージェントとして使う"></a>
 
-* **エージェントとして使う**：Cursor / Cline / Roo Code / Continue からはブラウザー画面の「API 接続」タブの設定でそのまま接続できます。また、リリースページの `yasakani-harness-0.7.7.zip` を使うと、ファイルの読み書きやコマンド実行を行うブラウザーエージェント画面が開きます（軽量モデル 12 GB〜・Qwen4-35B-A3B v2・Inkling-2 Mini・Gemma 4 31B を含む全4モデル系統に対応。[導入手順](harness/HARNESS_README.txt) · [開発に参加](CONTRIBUTING.md)）。
+* **エージェントとして使う**：Cursor / Cline / Roo Code / Continue からはブラウザー画面の「API 接続」タブの設定でそのまま接続できます。また、リリースページの `yasakani-harness-0.7.8.zip` を使うと、ファイルの読み書きやコマンド実行を行うブラウザーエージェント画面が開きます（軽量モデル 12 GB〜・Qwen4-35B-A3B v2・Inkling-2 Mini・Gemma 4 31B を含む全4モデル系統に対応。[導入手順](harness/HARNESS_README.txt) · [開発に参加](CONTRIBUTING.md)）。
 
 <a name="支援"></a>
 
