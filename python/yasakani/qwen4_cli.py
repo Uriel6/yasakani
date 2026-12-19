@@ -242,9 +242,20 @@ def resolve_files(root: Path, meta: dict, args) -> dict:
     if cli_vision == "off" and cli_vision_file:
         raise YasakaniError("cannot combine --vision off with --vision-file")
     vision_path: Optional[Path] = None
+    vision_backend, vision_vk = "cuda", None
+    if cli_vision == "off" and getattr(args, "vision_backend", None) == "vk-mtmd":
+        raise YasakaniError("cannot combine --vision off with --vision-backend vk-mtmd")
     if cli_vision != "off":
+        vision_backend, vision_vk = vision_backend_options(args)
         explicit_vision = cli_vision_file or (os.environ.get("YASAKANI_Q4_VISION_FILE") or "").strip() or None
-        if explicit_vision:
+        if vision_vk is not None:
+            # opt-in Vulkan backend: only an explicitly given mmproj GGUF; the folder's YQV4 sidecar is for the CUDA tower
+            from . import qwen4_vision_vk as vk
+            try:
+                vision_path = vk.check_mmproj(explicit_vision)
+            except vk.VkMtmdError as ex:
+                raise YasakaniError(str(ex)) from None
+        elif explicit_vision:
             vision_path = Path(explicit_vision)
             if not vision_path.is_file():
                 raise YasakaniError("Qwen4 vision sidecar not found: %s" % vision_path)
@@ -277,8 +288,36 @@ def resolve_files(root: Path, meta: dict, args) -> dict:
         "ple_by_suffix": ple_by_suffix,
         "draft": draft_path,
         "vision": vision_path,
+        "vision_backend": vision_backend if vision_path is not None else "cuda",
+        "vision_vk": vision_vk if vision_path is not None else None,
         "tokenizer": tok_path,
     }
+
+
+def vision_backend_options(args):
+    """``(backend, VkMtmdOptions or None)`` from --vision-backend / --vision-vk-device / --vision-vk-llama-dir (else their
+    environment variables).  The default ``cuda`` imports nothing; ``vk-mtmd`` checks the llama.cpp folder (presence of the
+    libraries only, nothing is loaded before the first image)."""
+    raw = getattr(args, "vision_backend", None)
+    if raw is None and not (os.environ.get("YASAKANI_Q4_VISION_BACKEND") or "").strip():
+        return "cuda", None
+    from . import qwen4_vision_vk as vk
+    try:
+        backend = vk.resolve_backend(raw)
+        if backend != vk.BACKEND_VK_MTMD:
+            return backend, None
+        opts = vk.resolve_options(getattr(args, "vision_vk_llama_dir", None), getattr(args, "vision_vk_device", None))
+        vk.check_llama_dir(opts.llama_dir)
+    except vk.VkMtmdError as ex:
+        raise YasakaniError(str(ex)) from None
+    return backend, opts
+
+
+def _plan_vision_key(info: dict) -> str:
+    """Vision VRAM the planner reserves on the NVIDIA GPU: none for the Vulkan backend."""
+    if info.get("vision_backend") == "vk-mtmd":
+        return "off"
+    return _resolve("_qwen4_vision_key", vision_key)(info["vision"])
 
 
 def drafter_key(draft_path: Optional[Path]) -> str:
@@ -376,7 +415,7 @@ def plan(info: dict, args, det=None):
         kv_mode=cur_kv_mode,
         ple_mode=cur_ple_mode,
         drafter=df_key,
-        vision=_resolve("_qwen4_vision_key", vision_key)(info["vision"]),
+        vision=_plan_vision_key(info),
         vision_auto_unload=True,
         available_ple_files=avail_ple,
         gpu=g,
@@ -519,7 +558,10 @@ def open_stack(args, *, warm: bool = True):
     active_draft = info["draft"] if cur_plan.draft_mode_code != DRAFT_NONE else None
     if active_draft is not None:
         h.say("drafter: DFlash2 (%s, %s)" % (active_draft.name, h.human(active_draft.stat().st_size)))
-    if info["vision"] is not None:
+    if info["vision"] is not None and info.get("vision_vk") is not None:
+        h.say("vision:  mmproj GGUF %s (%s) on Vulkan device %s via llama.cpp mtmd in %s (vk-mtmd; 0 MB of NVIDIA VRAM)" % (
+            info["vision"].name, h.human(info["vision"].stat().st_size), info["vision_vk"].device, info["vision_vk"].llama_dir))
+    elif info["vision"] is not None:
         h.say("vision:  YQV4 sidecar %s (%s)" % (info["vision"].name, h.human(info["vision"].stat().st_size)))
     if loop_passes > 1 and loop_adapter_path is not None:
         h.say("LOOPthinking mode (Qwen4): T=%d, omega=%.2f (%s), adapter %s" % (
@@ -655,9 +697,13 @@ def open_stack(args, *, warm: bool = True):
                 n_sup, ", ".join(sp.name for sp in suppress_paths)))
         if opencc_conv is not None:
             h.say("output OpenCC: %s" % opencc_cfg)
+        vision_vk = info.get("vision_vk") if vision_path is not None else None
         keep_vision_resident = bool(
             vision_path is not None
             and (
+                # vk-mtmd holds no NVIDIA VRAM: stays loaded unless --vision auto asks to free it after each request
+                (vision_vk is not None and str(getattr(args, "vision", None) or "").strip().lower() != "auto")
+                or
                 str(getattr(args, "vision", None) or "").strip().lower() == "on"
                 or (
                     not bool(getattr(cur_plan, "tight_12gb", False))
@@ -675,6 +721,7 @@ def open_stack(args, *, warm: bool = True):
             vision_max_image_tokens=getattr(args, "vision_max_image_tokens", None),
             vision_max_request_image_tokens=getattr(args, "vision_max_request_image_tokens", None),
             vision_auto_unload=not keep_vision_resident,
+            vision_vk=vision_vk,
             model_id=info["model_id"],
             loop_passes=loop_passes,
             loop_adapter=loop_adapter_path,
@@ -786,7 +833,7 @@ def cmd_info(args) -> int:
                                 kv_mode=_resolve("_qwen4_kv_mode", kv_mode)(args),
                                 ple_mode=_resolve("_qwen4_ple_mode", ple_mode)(args),
                                 drafter=_resolve("_qwen4_drafter_key", drafter_key)(info["draft"]),
-                                vision=_resolve("_qwen4_vision_key", vision_key)(info["vision"]),
+                                vision=_plan_vision_key(info),
                                 vision_auto_unload=True,
                                 available_ple_files=avail_ple,
                             )
