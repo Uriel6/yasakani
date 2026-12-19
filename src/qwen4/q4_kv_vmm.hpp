@@ -89,7 +89,7 @@ class Q4KvDevice {
     }
     const auto accessible = driver_.access(p, n, &access_, 1);
     if (accessible != CUDA_SUCCESS || released != CUDA_SUCCESS) {
-      if (!unmap(p, n)) throw std::runtime_error("CUDA KV map cleanup failed; reopen engine");
+      if (!unmap(p, n)) throw Q4KvFatal("CUDA KV map cleanup failed; reopen engine");
       check(released, "release");
       check(accessible, "access");
     }

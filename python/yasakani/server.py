@@ -50,7 +50,7 @@ from ._native import YasakaniError
 from .api_common import SamplingAndLimits, SingleToolGate, make_tool_call_id, parse_sampling_and_limits
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
                    clean_tools, parse_num as _num)
-from .env_config import get_env
+from .env_config import get_env, get_env_bool
 from .extensions import ExtensionContext, ExtensionRegistry, default_extension_registry
 
 MAX_BODY = 64 * 1024 * 1024
@@ -301,7 +301,7 @@ class RequestLog:
 
     @classmethod
     def from_env(cls) -> "RequestLog":
-        return cls(os.environ.get("YASAKANI_REQUEST_LOG", "").strip() not in ("", "0"))
+        return cls(get_env_bool("YSKN_REQUEST_LOG", "YASAKANI_REQUEST_LOG", default=False))
 
     def begin(self, conv_cache_status: Optional[dict]) -> Optional["RequestRecord"]:
         if not self.enabled:
@@ -309,19 +309,20 @@ class RequestLog:
         with self._lock:
             self._n += 1
             n = self._n
-        return RequestRecord(n, conv_cache_status)
+        return RequestRecord(n, conv_cache_status, write_lock=self._lock)
 
 
 class RequestRecord:
     """One request's telemetry, from its arrival to the end of its answer (see RequestLog)."""
 
-    def __init__(self, rid: int, conv_cache_status: Optional[dict]):
+    def __init__(self, rid: int, conv_cache_status: Optional[dict], *, write_lock: Optional[threading.Lock] = None):
         self.id = rid
         self.t = time.time()
         self._t0 = time.monotonic()
         self._locked: Optional[float] = None
         self._usage: Optional[Usage] = None
         self._cc0 = conv_cache_status
+        self._write_lock = write_lock
         self.outcome: Optional[str] = None                 # set on the way: "rejected" or "client_gone"
 
     def locked(self) -> None:
@@ -346,7 +347,7 @@ class RequestRecord:
         # No common first-token callback for all paths: use wait plus the first prompt reading, not all-stage prefill_ms.
         ttft = round((wait or 0.0) + float(u.prompt_ms), 1) if u is not None else None
         guard = ({k: u.loop_guard[k] for k in ("period", "run", "at", "tokens_before", "answer_tokens", "extra_tokens")
-                  if k in u.loop_guard and type(u.loop_guard[k]) is int} if u is not None and u.loop_guard is not None else None)
+                  if k in u.loop_guard and type(u.loop_guard[k]) is int} if u is not None and isinstance(u.loop_guard, dict) else None)
         return dict(
             id=self.id, t=round(self.t, 3), wait_ms=wait,
             prompt_tokens=num(u and int(u.prompt_tokens)), cached_tokens=num(u and int(u.cached_tokens)),
@@ -358,10 +359,15 @@ class RequestRecord:
         )
 
     def emit(self, status: str, conv_cache_status: Optional[dict], *, stream: bool) -> None:
-        line = "yasakani-request " + json.dumps(self.finish(status, conv_cache_status, stream=stream), separators=(",", ":"))
         try:
-            sys.stderr.write(line + "\n")
-            sys.stderr.flush()
+            line = "yasakani-request " + json.dumps(self.finish(status, conv_cache_status, stream=stream), separators=(",", ":"))
+            if self._write_lock is not None:
+                with self._write_lock:
+                    sys.stderr.write(line + "\n")
+                    sys.stderr.flush()
+            else:
+                sys.stderr.write(line + "\n")
+                sys.stderr.flush()
         except Exception:                                    # noqa: BLE001 - telemetry never breaks a request
             pass
 
@@ -1216,6 +1222,7 @@ def make_handler(state: ApiState):
                 else:
                     prepared = runner.prepare_checked(params)
             except RequestError as ex:
+                self._rl_note("rejected")
                 self._error(400, str(ex), err_code=getattr(ex, "code", None))
                 return False
             except Exception as ex:                              # noqa: BLE001
@@ -1526,9 +1533,12 @@ def make_handler(state: ApiState):
                 _client_gone_single_engine()
                 return False
             except Exception as ex:                              # noqa: BLE001
-                if not isinstance(ex, RequestError):
+                if isinstance(ex, RequestError):
+                    self._rl_note("rejected")
+                else:
                     _reset_single_engine()
                 if disconnected.is_set():
+                    self._rl_note("client_gone")
                     self.close_connection = True
                     return False
                 full = getattr(ex, "retry_after", None) is not None          # the scheduler's queue is full (QueueFull)

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 the YASAKANI authors
 """Qwen4 Vision CUDA primary / Vulkan iGPU fallback routing (on top of upstream vk-mtmd, no GPU needed)."""
 import os
 import tempfile
@@ -212,6 +214,29 @@ class FallbackOptionResolutionTests(unittest.TestCase):
         self.assertEqual(self.Q.vision_cuda_min_free_mib(self._args(vision_cuda_min_free_mib=-5)), 0)
         os.environ["YASAKANI_VISION_CUDA_MIN_FREE_MIB"] = "900"
         self.assertEqual(self.Q.vision_cuda_min_free_mib(self._args()), 900)
+
+    def test_low_min_free_threshold_does_not_thrash(self):
+        eng = _Eng()
+        cfg = R.Qwen4VisionConfig("x.yskn", vision_fallback_path="m.gguf", vision_fallback_vk=_OPTS,
+                                  vision_cuda_min_free_mib=256)
+        with mock.patch.object(R, "_query_gpu0_free_mib", return_value=400), \
+             mock.patch.object(R, "_vision_log", lambda msg: None):
+            cfg.encode_with_cache(eng, _img("a"))
+            self.assertTrue(eng.vision_loaded)
+            cfg.encode_with_cache(eng, _img("b"))
+            self.assertTrue(eng.vision_loaded)
+            self.assertEqual(eng.unloads, 0)
+
+    def test_query_gpu0_respects_missing_smi(self):
+        with mock.patch.object(R, "_nvml_handle", return_value=(None, None)), \
+             mock.patch("yasakani.gpu.smi_path", return_value=None):
+            prev = R._NVML_STATE.get("smi_missing")
+            R._NVML_STATE["smi_missing"] = False
+            try:
+                self.assertIsNone(R._query_gpu0_free_mib())
+                self.assertTrue(R._NVML_STATE["smi_missing"])
+            finally:
+                R._NVML_STATE["smi_missing"] = prev
 
 
 if __name__ == "__main__":

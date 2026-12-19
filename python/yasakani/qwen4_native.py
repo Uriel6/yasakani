@@ -1026,7 +1026,10 @@ class Qwen4Engine:
             info = Qwen4KvInfo()
             rc = self._f["yskn_q4_kv_control"](self._handle, limit, reserve_to, C.byref(info))
             if rc != STATUS_OK:
-                raise Qwen4Error(f"KV control failed ({rc}): {self.lib.last_error()}")
+                msg = f"KV control failed ({rc}): {self.lib.last_error()}"
+                if rc == STATUS_ERR_KV_RESERVE:
+                    raise KvReservationError(msg, status=rc)
+                raise Qwen4Error(msg, status=rc)
             self.max_ctx = info.limit
             self.vram_bytes = info.vram_bytes
             return {"capacity": info.capacity, "limit": info.limit, "position": info.position,
@@ -1040,7 +1043,7 @@ class Qwen4Engine:
 
     def _check(self, rc: int, op: str, *, recover: bool = False) -> None:
         if rc == STATUS_ERR_KV_RESERVE:
-            raise KvReservationError(f"{op}: {self.lib.last_error()}")
+            raise KvReservationError(f"{op}: {self.lib.last_error()}", status=rc)
         if rc != STATUS_OK:
             # A pre-entry cancellation and a missing frontier both refuse the operation
             # before touching native state. Neither clears a pre-existing failure.
@@ -1926,6 +1929,8 @@ class Qwen4Engine:
             fn = self._f.get(op)
             if fn is None:
                 raise Qwen4Error(f"loaded yskn_qwen4 library does not export {op}")
+            if isinstance(k, bool):
+                raise Qwen4Error("k must be an integer")
             try:
                 k = operator.index(k)
             except TypeError:

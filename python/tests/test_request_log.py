@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 the YASAKANI authors
 """Opt-in per-request telemetry line (YASAKANI_REQUEST_LOG=1), end to end with the C stub engine."""
 from __future__ import annotations
 
@@ -35,7 +37,7 @@ class RequestLogTests(unittest.TestCase):
         self.stub.clear_scripts()
         self.stub.delay_us(0)
         self.engine = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000)
-        env = {k: v for k, v in os.environ.items() if k != "YASAKANI_REQUEST_LOG"}
+        env = {k: v for k, v in os.environ.items() if k not in ("YSKN_REQUEST_LOG", "YASAKANI_REQUEST_LOG")}
         if env_value is not None:
             env["YASAKANI_REQUEST_LOG"] = env_value
         with mock.patch.dict(os.environ, env, clear=True):
@@ -170,6 +172,18 @@ class RequestRecordUnitTests(unittest.TestCase):
 
     def test_disabled_log_begins_nothing(self):
         self.assertIsNone(ysrv.RequestLog(False).begin(None))
+
+    def test_from_env_canonical_and_false_values(self):
+        for off_val in ("", "0", "false", "off", "no", "none"):
+            with mock.patch.dict(os.environ, {"YASAKANI_REQUEST_LOG": off_val}, clear=True):
+                self.assertFalse(ysrv.RequestLog.from_env().enabled, off_val)
+        with mock.patch.dict(os.environ, {"YSKN_REQUEST_LOG": "1"}, clear=True):
+            self.assertTrue(ysrv.RequestLog.from_env().enabled)
+
+    def test_emit_swallows_finish_errors(self):
+        rec = ysrv.RequestLog(True).begin(None)
+        rec.usage(Usage(prompt_ms=None))  # type: ignore[arg-type]
+        rec.emit("ok", None, stream=False)  # must never raise into HTTP finally block
 
 
 if __name__ == "__main__":

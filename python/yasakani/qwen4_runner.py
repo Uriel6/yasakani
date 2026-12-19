@@ -708,7 +708,7 @@ class _NvmlMemory(ctypes.Structure):
 
 
 _NVML_LOCK = threading.Lock()
-_NVML_STATE: Dict[str, Any] = {"tried": False, "lib": None, "handle": None}
+_NVML_STATE: Dict[str, Any] = {"tried": False, "lib": None, "handle": None, "smi_missing": False}
 _VISION_CUDA_STAY_MIN_FREE_MIB = 512  # an already-loaded CUDA tower stays while at least this much VRAM is free
 
 
@@ -720,10 +720,10 @@ def _nvml_handle() -> Tuple[Any, Any]:
         _NVML_STATE["tried"] = True
         names: List[str] = []
         if os.name == "nt":
-            names.append("nvml.dll")
+            names.append(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll"))
             pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files"
             names.append(os.path.join(pf, "NVIDIA Corporation", "NVSMI", "nvml.dll"))
-            names.append(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll"))
+            names.append("nvml.dll")
         else:
             names.extend(["libnvidia-ml.so.1", "libnvidia-ml.so"])
         lib = None
@@ -764,18 +764,28 @@ def _query_gpu0_free_mib() -> Optional[int]:
                 return int(mem.free // (1024 * 1024))
         except Exception:
             pass
+    if _NVML_STATE.get("smi_missing"):
+        return None
     try:
         import subprocess
+        from .gpu import smi_path
 
+        smi = smi_path()
+        if not smi:
+            _NVML_STATE["smi_missing"] = True
+            return None
         kw: Dict[str, Any] = {}
         if os.name == "nt":
             kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            [smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
             capture_output=True, timeout=5, check=False, **kw,
         ).stdout
         first = out.decode("ascii", "replace").strip().splitlines()[0].strip()
         return int(float(first))
+    except FileNotFoundError:
+        _NVML_STATE["smi_missing"] = True
+        return None
     except Exception:
         return None
 
@@ -937,10 +947,11 @@ class Qwen4VisionConfig:
         free_mib = _query_gpu0_free_mib()
         fs = self._fmt_free(free_mib)
         use_cuda: bool
+        stay_mib = min(_VISION_CUDA_STAY_MIN_FREE_MIB, self.vision_cuda_min_free_mib)
         if engine.vision_loaded:
-            use_cuda = free_mib is None or free_mib >= _VISION_CUDA_STAY_MIN_FREE_MIB
+            use_cuda = free_mib is None or free_mib >= stay_mib
             if use_cuda:
-                self._note_backend("cuda", "using CUDA (loaded, free=%s >= %d MiB)" % (fs, _VISION_CUDA_STAY_MIN_FREE_MIB))
+                self._note_backend("cuda", "using CUDA (loaded, free=%s >= %d MiB)" % (fs, stay_mib))
             else:
                 try:
                     engine.unload_vision()
@@ -948,7 +959,7 @@ class Qwen4VisionConfig:
                     _vision_log("CUDA vision unload failed: %s" % ex)
                 self._note_backend(
                     "vulkan",
-                    "falling back to Vulkan iGPU (free=%s < %d MiB; CUDA tower unloaded)" % (fs, _VISION_CUDA_STAY_MIN_FREE_MIB),
+                    "falling back to Vulkan iGPU (free=%s < %d MiB; CUDA tower unloaded)" % (fs, stay_mib),
                 )
         else:
             use_cuda = free_mib is None or free_mib >= self.vision_cuda_min_free_mib

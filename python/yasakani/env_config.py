@@ -136,6 +136,23 @@ ENV_CATALOG: Dict[str, EnvSpec] = {
         legacy=("YASAKANI_VISION_VK_LLAMA_DIR",),
         description="Folder holding Vulkan llama.cpp shared libraries for vk-mtmd",
     ),
+    "YSKN_Q4_VISION_FALLBACK_FILE": EnvSpec(
+        canonical="YSKN_Q4_VISION_FALLBACK_FILE",
+        legacy=("YASAKANI_Q4_VISION_FALLBACK_FILE",),
+        description="Optional Vulkan mmproj GGUF fallback path when CUDA VRAM is tight",
+    ),
+    "YSKN_VISION_CUDA_MIN_FREE_MIB": EnvSpec(
+        canonical="YSKN_VISION_CUDA_MIN_FREE_MIB",
+        legacy=("YASAKANI_VISION_CUDA_MIN_FREE_MIB",),
+        description="Minimum free GPU0 MiB required before routing Qwen4 Vision to CUDA",
+        default="1280",
+    ),
+    "YSKN_REQUEST_LOG": EnvSpec(
+        canonical="YSKN_REQUEST_LOG",
+        legacy=("YASAKANI_REQUEST_LOG",),
+        description="Opt-in per-request stderr JSON telemetry line (1/on/true/yes)",
+        default="0",
+    ),
     "YSKN_WIDE": EnvSpec(
         canonical="YSKN_WIDE",
         legacy=("YASAKANI_WIDE",),

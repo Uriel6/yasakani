@@ -3,6 +3,7 @@
 // Host ASan/LSan lifecycle, fault-injection, and ABI v2 test for EngineQwen4 (NO libcudart).
 #include "mock_cuda_runtime.hpp"
 #include "engine_qwen4.hpp"
+#include "q4_logit_readout.hpp"
 #include "yskn_v2_abi.h"
 #include <nlohmann/json.hpp>
 
@@ -24,7 +25,7 @@ extern "C" cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion(
 extern "C" cudaError_t CUDARTAPI cudaGetDriverEntryPoint(
     const char*, void** entry, unsigned long long, cudaDriverEntryPointQueryResult*) {
 #endif
-  *entry = nullptr;
+  if (entry) *entry = nullptr;
   return cudaErrorNotSupported;
 }
 
@@ -260,6 +261,8 @@ void launch_q4_hc_post_up_mix(float const*, float const*, float*, __half*, int, 
 void launch_q4_hc_pre_prefill(yskn_q4::Q4Weight const&, yskn_q4::Q4Weight const*, yskn_q4::Q4Weight const&, float const*, __half const*, int const*, float const*, float*, __half*, float*, float*, __half*, float*, int, cudaStream_t, int*, float*, float const*, bool, bool) {}
 void launch_q4_argmax(const float*, int, float*, int32_t*, int32_t*, cudaStream_t) {}
 void launch_q4_argmax_batch(const float*, int, int, float*, int32_t*, int32_t*, cudaStream_t) {}
+cudaError_t launch_q4_gather_logits(const float*, const int32_t*, int, float*, cudaStream_t) { return cudaSuccess; }
+cudaError_t launch_q4_topk_logits(const float*, int, int, LogitTile*, int32_t*, float*, cudaStream_t) { return cudaSuccess; }
 void launch_q4_ple_hash_gather(yskn_q4::PleGpuMeta const&, int const*, int*, float*, __half*, int, cudaStream_t, bool) {}
 void launch_q4_ple_gate_conv(float*, float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, float*, int, float, cudaStream_t, bool) {}
 void launch_q4_ple_commit_all(float*, const float*, const int32_t*, int32_t*, const int32_t*, cudaStream_t) {}

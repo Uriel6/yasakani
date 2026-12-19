@@ -10,6 +10,8 @@
 
 namespace yskn_q4 {
 
+struct Q4KvFatal : std::runtime_error { using std::runtime_error::runtime_error; };
+
 template<class Device>
 class Q4KvPages {
   struct Range { uintptr_t base; size_t bytes; };
@@ -99,6 +101,9 @@ class Q4KvPages {
         ++mapped_;
         bytes_ += p.bytes;
       }
+    } catch (const Q4KvFatal&) {
+      failed_ = true;
+      throw;
     } catch (...) {
       while (mapped_ > previous) pop();
       throw;

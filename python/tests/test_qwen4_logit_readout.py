@@ -6,8 +6,12 @@ import unittest
 
 import numpy as np
 
-from test_qwen4_conv_cache import StateMockDll
-from test_qwen4_pkg import MockQwen4CDll
+try:
+    from tests.test_qwen4_conv_cache import StateMockDll
+    from tests.test_qwen4_pkg import MockQwen4CDll
+except ImportError:
+    from test_qwen4_conv_cache import StateMockDll
+    from test_qwen4_pkg import MockQwen4CDll
 from yasakani import qwen4_native as qnat
 
 
@@ -102,7 +106,7 @@ class TestQwen4LogitReadout(unittest.TestCase):
         for ids in selected_inputs:
             with self.assertRaises(qnat.Qwen4Error):
                 self.engine.get_selected_logits(ids)
-        for k in (-1, 0, 65, 2**32 + 1, 1.5, "1"):
+        for k in (-1, 0, 65, 2**32 + 1, 1.5, "1", True, False):
             with self.subTest(k=k), self.assertRaises(qnat.Qwen4Error):
                 self.engine.get_topk_logits(k)
         self.assertEqual(self.calls, [])

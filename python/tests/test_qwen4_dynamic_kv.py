@@ -32,8 +32,9 @@ class KvAdmissionTests(unittest.TestCase):
         ) as engine:
             _ = engine.prefill([8, 9])
             dll.fail_prefill_code = -11  # Pre-write reservation failure in the C ABI.
-            with self.assertRaises(KvReservationError):
+            with self.assertRaises(KvReservationError) as ctx:
                 _ = engine.prefill([10])
+            self.assertEqual(ctx.exception.status, -11)
             self.assertEqual((engine.position(), engine.fed_ids), (2, (8, 9)))
             dll.fail_prefill_code = None
             _ = engine.prefill([10])
