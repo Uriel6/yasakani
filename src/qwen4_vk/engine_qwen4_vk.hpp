@@ -158,7 +158,9 @@ class EngineQwen4Vk {
   std::unique_ptr<Q4VkStateSnapshot> save_state();
   void restore_state(const Q4VkStateSnapshot& snap);
 
-  int32_t prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk = nullptr);
+  // With `out_hidden` ([ids.size(), hidden_size] f32), also copies every token's final hidden state (the lm_head input).
+  int32_t prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk = nullptr,
+                  float* out_hidden = nullptr);
   int32_t decode_one(int32_t tok_id, bool use_graph = true, bool update_draft = true);
   SpecRoundResult decode_speculative_round(
       int32_t frontier_tok, int max_draft,
@@ -301,6 +303,7 @@ class EngineQwen4Vk {
   float rope_theta_ = kDefaultRopeTheta;
   bool use_rotg4_ = true;
   bool hc_is_q8_ = false;
+  bool capture_hidden_ = false;
   std::string device_name_;
 
   // Cancellation, sampling, speculative decoding & suppression

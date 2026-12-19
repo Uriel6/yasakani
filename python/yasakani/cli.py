@@ -1650,10 +1650,16 @@ def cmd_serve_clef(args) -> int:
     path = Path(args.checkpoint)
     if not (path / "model.safetensors.index.json").is_file():
         raise YasakaniError("serve-clef requires the full Clef-2 checkpoint, including model.safetensors.index.json")
+    native = args.weights is not None or args.ple is not None
+    if native and (args.weights is None or args.ple is None):
+        raise YasakaniError("serve-clef needs both --weights and --ple for the native engine")
+    if native and not 1 <= args.max_ctx <= 16384:
+        raise YasakaniError("--max-ctx must be in [1, 16384] for Clef")
+    if native and args.pointer_head is not None:
+        raise YasakaniError("--pointer-head requires the BF16 backend without --weights and --ple")
     try:
         from safetensors import SafetensorError
         from .clef import ClefHead
-        from .clef_checkpoint import ClefCheckpoint
         from .qwen4_tokenizer import Qwen4Tokenizer
     except ImportError as ex:
         raise YasakaniError(f"serve-clef requires yasakani[clef-full]: {ex}") from ex
@@ -1671,11 +1677,31 @@ def cmd_serve_clef(args) -> int:
         try:
             tokenizer = Qwen4Tokenizer(path / "tiktoken.model")
             head = ClefHead(path)
-            engine = ClefCheckpoint(path, args.device)
+            if not native:
+                from .clef_checkpoint import ClefCheckpoint
+
+                engine = ClefCheckpoint(path, args.device)
+                runner = SimpleNamespace(engine=engine, tok=tokenizer, head=head, pointer=pointer, vision=engine.processor)
+                return None, runner, None, [f"ready: Clef-2 BF16 decisions at {base}/v1/systemone"]
+            from .clef_vk import ClefVkFeatures
+            from .qwen4_native import Qwen4Engine
+        except ImportError as ex:
+            raise YasakaniError(f"serve-clef requires yasakani[clef-full]: {ex}") from ex
         except (OSError, ValueError, KeyError, RuntimeError, SafetensorError) as ex:
             raise YasakaniError(f"cannot load Clef-2 checkpoint: {ex}") from ex
-        runner = SimpleNamespace(engine=engine, tok=tokenizer, head=head, pointer=pointer, vision=engine.processor)
-        return None, runner, None, [f"ready: Clef-2 BF16 decisions at {base}/v1/systemone"]
+        # A BF16 KV cache keeps the decisions closest to the BF16 reference.
+        qwen4 = Qwen4Engine(args.weights, args.ple, max_ctx=args.max_ctx, kv_mode="bf16", ple_mode="mmap", dll=args.dll)
+        if not qwen4.supports_prefill_hidden:
+            qwen4.close()
+            raise YasakaniError("serve-clef requires a native library with yskn_q4_prefill_hidden support")
+        try:
+            features = ClefVkFeatures(qwen4, path)
+        except (OSError, ValueError, KeyError, TypeError, SafetensorError) as ex:
+            qwen4.close()
+            raise YasakaniError(f"cannot read the Clef-2 output embedding: {ex}") from ex
+        runner = SimpleNamespace(engine=features, tok=tokenizer, head=head, vision=None)
+        return features, runner, None, [f"ready: Clef-2 text decisions at {base}/v1/systemone "
+                                        f"(native engine, context {features.max_ctx} tokens)"]
 
     return cli_common.run_serve(args, cfg, setup, hooks=cli_common.hooks_from_cli_module(sys.modules[__name__]))
 
@@ -1684,7 +1710,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="yasakani", description="Run Qwen3.8-27B locally on one NVIDIA RTX GPU with the YASAKANI engine "
                                                            "(tested on the RTX 5090 under Windows).")
     ap.add_argument("--version", action="version", version="yasakani " + __version__ + (" (%s)" % BUILD_NOTE if BUILD_NOTE else ""))
-    sub = ap.add_subparsers(dest="cmd", required=True, metavar="{info,serve,chat,bench,selfcheck,verify,update,report}")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="{info,serve,serve-clef,chat,bench,selfcheck,verify,update,report}")
 
     sp = sub.add_parser("info", help="check this computer, the engine library and (with --model-dir) a model folder")
     _add_model_dir_args(sp)
@@ -1696,10 +1722,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_model_dir_args(sp)
     sp.set_defaults(func=cmd_verify)
 
-    sp = sub.add_parser("serve-clef", help="serve text and image decisions from a full local Cloudflare/clef-2 checkpoint")
+    sp = sub.add_parser("serve-clef", help="serve Clef-2 decisions from a full local Cloudflare/clef-2 checkpoint "
+                                           "(BF16 backbone, or converted weights on the native engine)")
     sp.add_argument("--checkpoint", required=True, metavar="DIR", help="original BF16 checkpoint and joint head")
     sp.add_argument("--pointer-head", metavar="NPZ", help="optional Clef pointer-v2 weights for literal extraction")
-    sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="backbone device (default: cpu)")
+    sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="BF16 backbone device (default: cpu)")
+    sp.add_argument("--weights", metavar="FILE",
+                    help="converted Qwen4 weights (.yq4) to run the backbone on the native engine; text only")
+    sp.add_argument("--ple", metavar="FILE", help="PLE sidecar (.ple4 or .ple8) for --weights")
+    sp.add_argument("--max-ctx", type=int, default=16384, help="native engine context in tokens (default: 16384)")
+    sp.add_argument("--dll", help="path of the Qwen4 engine library (default: $YASAKANI_QWEN4_DLL, "
+                                  "or the bin folder next to the package)")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT)
     sp.add_argument("--api-key", default=os.environ.get("YASAKANI_API_KEY"))

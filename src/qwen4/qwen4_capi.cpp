@@ -140,6 +140,20 @@ YSKN_Q4_API int32_t yskn_q4_prefill(yskn_q4_engine* e,
   }
 }
 
+YSKN_Q4_API int32_t yskn_q4_prefill_hidden(yskn_q4_engine* e,
+                                           const int32_t* ids,
+                                           int32_t n_ids,
+                                           float* out_hidden,
+                                           int64_t out_capacity,
+                                           int32_t* out_next_tok) {
+  clear_err();
+  if (!e || !e->eng || !ids || n_ids <= 0 || !out_hidden || out_capacity <= 0) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid prefill_hidden arguments");
+  }
+  (void)out_next_tok;
+  return set_err(YSKN_Q4_ERR_UNSUPPORTED, "prefill_hidden is implemented by the Vulkan engine only");
+}
+
 YSKN_Q4_API int32_t yskn_q4_step(yskn_q4_engine* e,
                                  int32_t tok_id,
                                  int32_t use_graph,

@@ -378,6 +378,10 @@ SUPPRESS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_set_suppress": ([P, C.POINTER(I32), I32], I32),
 }
 
+CLEF_SIGNATURES: Dict[str, Tuple[list[Any], Any]] = {
+    "yskn_q4_prefill_hidden": ([P, C.POINTER(I32), I32, C.POINTER(F32), I64, C.POINTER(I32)], I32),
+}
+
 # Additive selfcheck v2 verification C ABI extensions (bound optionally so legacy 31-export DLLs
 # keep supports_verify_nll=False / supports_verify_batch_logits=False and trigger Python fallbacks).
 VERIFY_SIGNATURES: Dict[str, Tuple[list, Any]] = {
@@ -668,6 +672,7 @@ class Qwen4NativeLib:
             STEER_TEST_SIGNATURES,
             SUPPRESS_SIGNATURES,
             VERIFY_SIGNATURES,
+            CLEF_SIGNATURES,
         ):
             for name, (argtypes, restype) in sig_map.items():
                 f = getattr(self.dll, name, None)
@@ -687,6 +692,13 @@ class Qwen4NativeLib:
     @property
     def supports_truncate(self) -> bool:
         return "yskn_q4_truncate" in self.fn
+
+    @property
+    def supports_prefill_hidden(self) -> bool:
+        if "yskn_q4_prefill_hidden" not in self.fn:
+            return False
+        info = self.build_info()
+        return "prefill_hidden=1" in {tok.strip() for tok in info.split(";") if tok.strip()}
 
     @property
     def supports_cancel(self) -> bool:
@@ -777,6 +789,13 @@ class Qwen4NativeLib:
         if isinstance(raw, int):
             raw = C.string_at(raw)
         return raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+
+
+def _clef_indices(values: Sequence[int] | Sequence[Sequence[int]] | np.ndarray) -> np.ndarray:
+    arr = np.asarray(values)
+    if arr.dtype.kind not in "iu" or np.any(arr < 0) or np.any(arr > 0x7fffffff):
+        raise ValueError("expected nonnegative int32 Clef indices")
+    return np.ascontiguousarray(arr, dtype=np.int32)
 
 
 def _i32_ptr(arr: np.ndarray) -> Any:
@@ -1010,6 +1029,10 @@ class Qwen4Engine:
     @property
     def supports_verify_batch_logits(self) -> bool:
         return self.lib.supports_verify_batch_logits
+
+    @property
+    def supports_prefill_hidden(self) -> bool:
+        return self.lib.supports_prefill_hidden
 
     def suppressed_count(self) -> int:
         return len(self._suppress_ids)
@@ -1482,9 +1505,23 @@ class Qwen4Engine:
 
     def prefill(self, ids: Sequence[int] | np.ndarray) -> int:
         """Feed ``ids`` into the engine starting from the current position; return greedy next token."""
+        return self._prefill_ids(ids, "yskn_q4_prefill")
+
+    def prefill_hidden(self, ids: Sequence[int] | np.ndarray) -> np.ndarray:
+        """Feed ``ids`` like :meth:`prefill`; return every token's final hidden state ``[len(ids), 2048]`` (FP32)."""
+        if not self.supports_prefill_hidden:
+            raise Qwen4Error("this Qwen4 engine library does not export yskn_q4_prefill_hidden")
+        tokens = _clef_indices(ids)
+        if tokens.ndim != 1 or not 1 <= tokens.size <= min(self.max_ctx, 16384):
+            raise ValueError("invalid Clef hidden prefill length")
+        hidden = np.empty((tokens.size, HIDDEN_SIZE), dtype=np.float32)
+        self._prefill_ids(tokens, "yskn_q4_prefill_hidden", _f32_ptr(hidden), int(hidden.size))
+        return hidden
+
+    def _prefill_ids(self, ids: Sequence[int] | np.ndarray, op: str, *outputs: Any) -> int:
         arr = np.ascontiguousarray(np.asarray(ids, dtype=np.int32).ravel())
         if arr.size == 0:
-            raise ValueError("prefill requires at least one token ID")
+            raise ValueError(f"{op.removeprefix('yskn_q4_')} requires at least one token ID")
         with self._lock:
             self._need_open()
             if len(self._fed_ids) + int(arr.size) > self.max_ctx:
@@ -1493,8 +1530,8 @@ class Qwen4Engine:
                 )
             nxt = C.c_int32(0)
             try:
-                rc = int(self._f["yskn_q4_prefill"](self._handle, _i32_ptr(arr), int(arr.size), C.byref(nxt)))
-                self._check(rc, "yskn_q4_prefill")
+                rc = int(self._f[op](self._handle, _i32_ptr(arr), int(arr.size), *outputs, C.byref(nxt)))
+                self._check(rc, op)
             except Exception as error:
                 self._reset_after_error(error)
                 raise

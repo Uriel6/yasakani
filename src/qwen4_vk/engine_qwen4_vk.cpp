@@ -926,6 +926,14 @@ void EngineQwen4Vk::forward_tokens(
     }
   }
 
+  if (capture_hidden_) {
+    q4_vk_hc_down_inj_act(*cb_, *ps_, model_.final_hc_down, nullptr,
+                          sc.Hn, hn_qx, hn_xsc, sc.hc_lo, VkBufSlice{}, T, sc);
+    cb_->barrier_compute_to_compute();
+    q4_vk_hc_up_mix_mean(*cb_, *ps_, model_.final_hc_up, sc.Hn, sc.hc_lo, sc.hidden_out, T, sc);
+    cb_->barrier_compute_to_compute();
+  }
+
   // 6. Final HC collapse + LM Head + GPU Suppress + Argmax.
   if (need_logits) {
     if (verify_m8) {
@@ -972,7 +980,8 @@ void EngineQwen4Vk::forward_tokens(
   }
 }
 
-int32_t EngineQwen4Vk::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk) {
+int32_t EngineQwen4Vk::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk,
+                               float* out_hidden) {
   const int N = static_cast<int>(ids.size());
   if (N <= 0) {
     throw std::invalid_argument("EngineQwen4Vk::prefill requires at least one token");
@@ -990,6 +999,12 @@ int32_t EngineQwen4Vk::prefill(const std::vector<int32_t>& ids, std::vector<Laye
       throw std::runtime_error("EngineQwen4Vk::prefill cancelled");
     }
   };
+
+  capture_hidden_ = out_hidden != nullptr;
+  struct CaptureReset {
+    bool& flag;
+    ~CaptureReset() { flag = false; }
+  } capture_reset{capture_hidden_};
 
   int off = 0;
   while (off < N) {
@@ -1014,6 +1029,10 @@ int32_t EngineQwen4Vk::prefill(const std::vector<int32_t>& ids, std::vector<Laye
     }
     cb_->barrier_compute_to_host();
     cb_->submit_and_wait();
+    if (out_hidden) {
+      read_slice(model_.scratch.hidden_out, out_hidden + static_cast<size_t>(off) * static_cast<size_t>(H_),
+                 static_cast<size_t>(T) * static_cast<size_t>(H_) * sizeof(float));
+    }
 
     update_ple_ctx2_host(ids.data() + off, T);
     record_kv_prefix_tokens(pos_, ids.data() + off, T);

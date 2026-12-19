@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1416,6 +1417,11 @@ inline bool q4_state_take_host(const HybridSpecController& live, const void* blo
   return true;
 }
 
+// state_restore refuses the blob (damaged, another load, other settings): nothing of the live state was written.
+struct Q4StateRefused : std::runtime_error { using std::runtime_error::runtime_error; };
+// save / restore asked where it cannot run (position 0, multimodal state, buffer too small).
+struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_error; };
+
 }  // namespace yskn_q4
 
 #ifndef YSKN_Q4_HYBRID_LOOKUP_ONLY
@@ -1574,11 +1580,6 @@ struct LayerChecksum {
   float sum = 0.0f;
   float head4[4] = {};
 };
-
-// state_restore refuses the blob (damaged, another load, other settings): nothing of the live state was written.
-struct Q4StateRefused : std::runtime_error { using std::runtime_error::runtime_error; };
-// save / restore asked where it cannot run (position 0, multimodal state, buffer too small).
-struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_error; };
 
 struct SpecRoundResult {
   int n_tokens = 0;    // Total emitted tokens written to out_tokens (1..8)
