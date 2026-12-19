@@ -18,6 +18,7 @@ from typing import List, Optional
 
 from . import cli_common
 from ._native import YasakaniError
+from .env_config import get_env
 
 SELFCHECK_FORMAT = "yasakani-qwen4-selfcheck-v1"
 SELFCHECK_CASES = (
@@ -47,7 +48,7 @@ def _resolve(cli_name: str, local_val):
 def ple_mode(args) -> str:
     raw = getattr(args, "ple_mode", None)
     if raw is None:
-        raw = (os.environ.get("YASAKANI_Q4_PLE_MODE") or "").strip() or "auto"
+        raw = (get_env("YSKN_Q4_PLE_MODE", "YASAKANI_Q4_PLE_MODE") or "").strip() or "auto"
     val = str(raw).strip().lower()
     if val not in ("auto", "fp8_pinned", "q4_pinned", "mmap", "vram"):
         raise YasakaniError("--ple-mode (or YASAKANI_Q4_PLE_MODE) must be one of auto, fp8_pinned, q4_pinned, mmap, vram (got %r)" % raw)
@@ -57,7 +58,7 @@ def ple_mode(args) -> str:
 def kv_mode(args) -> str:
     raw = getattr(args, "kv_mode", None)
     if raw is None:
-        raw = (os.environ.get("YASAKANI_Q4_KV_MODE") or "").strip() or "rotg4"
+        raw = (get_env("YSKN_Q4_KV_MODE", "YASAKANI_Q4_KV_MODE") or "").strip() or "rotg4"
     val = str(raw).strip().lower()
     if val not in ("rotg4", "bf16"):
         raise YasakaniError("--kv-mode (or YASAKANI_Q4_KV_MODE) must be one of rotg4, bf16 (got %r)" % raw)
@@ -68,7 +69,7 @@ def draft_policy(args) -> str:
     cli_draft = _hooks().cli_mod._draft_mode_of(args)
     if cli_draft is not None:
         return cli_draft
-    raw = (os.environ.get("YASAKANI_DRAFT") or "").strip().lower()
+    raw = (get_env("YSKN_DRAFT", "YASAKANI_DRAFT") or "").strip().lower()
     if not raw:
         return "auto"
     if raw not in ("auto", "on", "off"):
@@ -79,7 +80,12 @@ def draft_policy(args) -> str:
 def vram_budget_mib(args) -> int:
     raw = getattr(args, "vram_budget_mib", None)
     if raw is None:
-        raw = os.environ.get("YASAKANI_VRAM_BUDGET_MIB", "0")
+        if "YSKN_VRAM_BUDGET_MIB" in os.environ:
+            raw = os.environ["YSKN_VRAM_BUDGET_MIB"]
+        elif "YASAKANI_VRAM_BUDGET_MIB" in os.environ:
+            raw = os.environ["YASAKANI_VRAM_BUDGET_MIB"]
+        else:
+            raw = "0"
     try:
         return cli_common.parse_vram_budget_mib(raw)
     except ValueError as ex:
@@ -89,7 +95,12 @@ def vram_budget_mib(args) -> int:
 def _vram_budget_gap_mib() -> int:
     from .qwen4_gpu_plan import Qwen4PlanError
 
-    raw = os.environ.get("YASAKANI_VRAM_BUDGET_GAP_MIB", "512")
+    if "YSKN_VRAM_BUDGET_GAP_MIB" in os.environ:
+        raw = os.environ["YSKN_VRAM_BUDGET_GAP_MIB"]
+    elif "YASAKANI_VRAM_BUDGET_GAP_MIB" in os.environ:
+        raw = os.environ["YASAKANI_VRAM_BUDGET_GAP_MIB"]
+    else:
+        raw = "512"
     if not (raw.isascii() and raw.isdecimal() and len(raw) <= 10 and 0 <= int(raw) <= 4096):
         raise Qwen4PlanError("YASAKANI_VRAM_BUDGET_GAP_MIB must be an integer 0..4096")
     return int(raw)
@@ -220,7 +231,7 @@ def resolve_files(root: Path, meta: dict, args) -> dict:
     pol = _draft_pol(args)
     draft_path: Optional[Path] = None
     if pol != "off":
-        explicit_draft = cli_dflash2 or (os.environ.get("YASAKANI_Q4_DFLASH2") or "").strip() or None
+        explicit_draft = cli_dflash2 or (get_env("YSKN_Q4_DFLASH2", "YASAKANI_Q4_DFLASH2") or "").strip() or None
         if explicit_draft:
             draft_path = Path(explicit_draft)
             if not draft_path.is_file():
@@ -247,7 +258,7 @@ def resolve_files(root: Path, meta: dict, args) -> dict:
         raise YasakaniError("cannot combine --vision off with --vision-backend vk-mtmd")
     if cli_vision != "off":
         vision_backend, vision_vk = vision_backend_options(args)
-        explicit_vision = cli_vision_file or (os.environ.get("YASAKANI_Q4_VISION_FILE") or "").strip() or None
+        explicit_vision = cli_vision_file or (get_env("YSKN_Q4_VISION_FILE", "YASAKANI_Q4_VISION_FILE") or "").strip() or None
         if vision_vk is not None:
             # opt-in Vulkan backend: only an explicitly given mmproj GGUF; the folder's YQV4 sidecar is for the CUDA tower
             from . import qwen4_vision_vk as vk
@@ -299,7 +310,7 @@ def vision_backend_options(args):
     environment variables).  The default ``cuda`` imports nothing; ``vk-mtmd`` checks the llama.cpp folder (presence of the
     libraries only, nothing is loaded before the first image)."""
     raw = getattr(args, "vision_backend", None)
-    if raw is None and not (os.environ.get("YASAKANI_Q4_VISION_BACKEND") or "").strip():
+    if raw is None and not (get_env("YSKN_Q4_VISION_BACKEND", "YASAKANI_Q4_VISION_BACKEND") or "").strip():
         return "cuda", None
     from . import qwen4_vision_vk as vk
     try:
@@ -389,7 +400,7 @@ def plan(info: dict, args, det=None):
     host_request = getattr(args, "host_expert_layers", "off")
     measured_free = vram_free
     capped = bool(budget and measured_free is not None and budget < measured_free)
-    if budget and os.environ.get("YASAKANI_VRAM_BUDGET_STRICT") == "1" and not capped:
+    if budget and get_env("YSKN_VRAM_BUDGET_STRICT", "YASAKANI_VRAM_BUDGET_STRICT") == "1" and not capped:
         raise qplan.Qwen4PlanError(
             f"VRAM budget strict: capped=no (budget {budget} MiB, measured free {measured_free} MiB); "
             "comparable runs require measured free VRAM above the budget")
@@ -584,7 +595,7 @@ def open_stack(args, *, warm: bool = True):
     engine_env = dict(loop_env)
     host_key = "YSKN_Q4_HOST_EXPERT_LAYERS"
     retry_host = getattr(args, "host_expert_layers", "off") == "auto" and host_key not in os.environ
-    strict_budget = bool(vram_budget_mib(args) and os.environ.get("YASAKANI_VRAM_BUDGET_STRICT") == "1")
+    strict_budget = bool(vram_budget_mib(args) and get_env("YSKN_VRAM_BUDGET_STRICT", "YASAKANI_VRAM_BUDGET_STRICT") == "1")
     if host_key not in os.environ:
         host_value = cur_plan.to_env().get(host_key)
         if host_value is not None:
@@ -750,6 +761,36 @@ def cmd_info(args) -> int:
 
     h = _hooks()
 
+    if getattr(args, "dump_config", False):
+        root = Path(args.qwen4_model_dir)
+        model_id = root.name or "qwen4-35b-a3b"
+        cur_plan = None
+        extra = {}
+        try:
+            extra["ple_mode"] = _resolve("_qwen4_ple_mode", ple_mode)(args)
+            extra["kv_mode"] = _resolve("_qwen4_kv_mode", kv_mode)(args)
+            extra["draft"] = _resolve("_qwen4_draft_policy", draft_policy)(args)
+            extra["vision_backend"] = getattr(args, "vision_backend", None) or (
+                get_env("YSKN_Q4_VISION_BACKEND", "YASAKANI_Q4_VISION_BACKEND") or "cuda"
+            )
+            meta = _resolve("_qwen4_folder_meta", folder_meta)(root)
+            info = _resolve("_qwen4_resolve_files", resolve_files)(root, meta, args)
+            model_id = info.get("model_id") or model_id
+            cur_plan, _, _, _ = _resolve("_qwen4_plan", plan)(info, args)
+        except Exception:
+            pass
+        payload = cli_common.build_dump_config(
+            args,
+            family="qwen4",
+            model_id=model_id,
+            model_dir=root,
+            plan=cur_plan,
+            resolved_extra=extra,
+            version=h.version,
+        )
+        cli_common.emit_dump_config(payload)
+        return 0
+
     def _engine_section(found) -> bool:
         prefer_hip = bool(found and all(g.is_rocm for g in found))
         try:
@@ -805,7 +846,7 @@ def cmd_info(args) -> int:
                     print("  note       %s" % line)
             except qplan.Qwen4PlanError as ex:
                 print("  plan       NOTE: %s" % ex)
-                if vram_budget_mib(args) and os.environ.get("YASAKANI_VRAM_BUDGET_STRICT") == "1":
+                if vram_budget_mib(args) and get_env("YSKN_VRAM_BUDGET_STRICT", "YASAKANI_VRAM_BUDGET_STRICT") == "1":
                     print("  plan       PROBLEM: VRAM budget strict: no idle replanning after a planning error")
                     return False
                 if _found:
@@ -960,6 +1001,39 @@ def cmd_serve(args) -> int:
         default_seed=default_seed,
     )
     qrun.configure_server_config(cfg)
+
+    if getattr(args, "dump_config", False):
+        root = Path(args.qwen4_model_dir)
+        model_id = cfg.model_id
+        cur_plan = None
+        extra = {
+            "ple_mode": _resolve("_qwen4_ple_mode", ple_mode)(args),
+            "kv_mode": _resolve("_qwen4_kv_mode", kv_mode)(args),
+            "draft": _resolve("_qwen4_draft_policy", draft_policy)(args),
+            "vision_backend": getattr(args, "vision_backend", None) or (
+                get_env("YSKN_Q4_VISION_BACKEND", "YASAKANI_Q4_VISION_BACKEND") or "cuda"
+            ),
+        }
+        try:
+            meta = _resolve("_qwen4_folder_meta", folder_meta)(root)
+            info = _resolve("_qwen4_resolve_files", resolve_files)(root, meta, args)
+            model_id = info.get("model_id") or model_id
+            cur_plan, _, _, _ = _resolve("_qwen4_plan", plan)(info, args)
+        except Exception:
+            pass
+        cfg.model_id = model_id
+        payload = cli_common.build_dump_config(
+            args,
+            family="qwen4",
+            model_id=model_id,
+            model_dir=root,
+            server_cfg=cfg,
+            plan=cur_plan,
+            resolved_extra=extra,
+            version=h.version,
+        )
+        cli_common.emit_dump_config(payload)
+        return 0
 
     def _setup(_state, cur_cfg, base: str):
         info, eng, _fmt, runner, cur_plan = _resolve("_qwen4_open_stack", open_stack)(args, warm=not args.no_warmup)

@@ -529,6 +529,49 @@ class CliParsingTests(unittest.TestCase):
         with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
             p.parse_args(["--vision-backend", "vulkan"])
 
+    def test_non_qwen4_families_reject_vk_mtmd_flags(self):
+        from yasakani import cli_common
+
+        parser = self.cli.build_parser()
+        cases = (
+            (["--vision-backend", "vk-mtmd"], "--vision-backend"),
+            (["--vision-vk-device", "Vulkan1"], "--vision-vk-device"),
+            (["--vision-vk-llama-dir", "C:/llama-vk"], "--vision-vk-llama-dir"),
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in (vk.ENV_BACKEND, vk.ENV_DEVICE, vk.ENV_LLAMA_DIR,
+                      vk.ENV_BACKEND_CANON, vk.ENV_DEVICE_CANON, vk.ENV_LLAMA_DIR_CANON):
+                os.environ.pop(k, None)
+            for fam in ("qwen35", "gemma4", "inkling2", "inkling2_hf"):
+                for extra, flag in cases:
+                    with self.subTest(family=fam, extra=extra):
+                        args = parser.parse_args(["serve", *extra])
+                        with self.assertRaisesRegex(YasakaniError, flag):
+                            cli_common.validate_family_options(fam, "serve", args)
+            # Qwen4 accepts all three flags.
+            q4_args = parser.parse_args([
+                "serve", "--vision-backend", "vk-mtmd",
+                "--vision-vk-device", "Vulkan1", "--vision-vk-llama-dir", "C:/llama-vk",
+            ])
+            cli_common.validate_family_options("qwen4", "serve", q4_args)
+
+        # Canonical YSKN_* env vars take precedence over legacy YASAKANI_*.
+        self.assertEqual(
+            vk.resolve_backend(None, env={vk.ENV_BACKEND_CANON: "vk-mtmd", vk.ENV_BACKEND: "cuda"}),
+            "vk-mtmd",
+        )
+        opts = vk.resolve_options(
+            None, None,
+            env={
+                vk.ENV_LLAMA_DIR_CANON: "C:/canon-llama",
+                vk.ENV_LLAMA_DIR: "C:/legacy-llama",
+                vk.ENV_DEVICE_CANON: "780M",
+                vk.ENV_DEVICE: "0",
+            },
+        )
+        self.assertEqual(opts.llama_dir, os.path.abspath("C:/canon-llama"))
+        self.assertEqual(opts.device, "780M")
+
 
 if __name__ == "__main__":
     unittest.main()

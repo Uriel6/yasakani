@@ -18,6 +18,20 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 try:
+    from .env_config import get_env as _get_env
+except ImportError:
+    try:
+        from yasakani.env_config import get_env as _get_env  # type: ignore[import-not-found]
+    except Exception:
+        def _get_env(canonical: str, *legacy: str, env: Any = None, default: Optional[str] = None) -> Optional[str]:
+            src = os.environ if env is None else env
+            for name in (canonical, *legacy):
+                raw = src.get(name)
+                if raw is not None and str(raw).strip() != "":
+                    return str(raw)
+            return default
+
+try:
     from ._native import (
         YasakaniError as _BaseError,
         _ensure_wsl_ptxjit_preloaded as _nat_ensure_wsl_ptxjit,
@@ -45,7 +59,7 @@ except ImportError:
             if not p_sys.startswith("linux"):
                 return None
             env = os.environ if environ is None else environ
-            if (env.get("YASAKANI_WSL_PRELOAD_PTXJIT") or "").strip().lower() in ("0", "false", "no", "off"):
+            if (_get_env("YSKN_WSL_PRELOAD_PTXJIT", "YASAKANI_WSL_PRELOAD_PTXJIT", env=env) or "").strip().lower() in ("0", "false", "no", "off"):
                 return None
             try:
                 root = Path(drivers_dir)
@@ -459,8 +473,8 @@ def _is_rocm_environment(environ: Optional[Dict[str, str]] = None, plat: Optiona
     for var in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
         if var in env and (env.get(var) or "").strip():
             return True
-    for var in ("YASAKANI_ROCM_SMI", "YASAKANI_AMD_SMI"):
-        v = (env.get(var) or "").strip()
+    for canon, legacy in (("YSKN_ROCM_SMI", "YASAKANI_ROCM_SMI"), ("YSKN_AMD_SMI", "YASAKANI_AMD_SMI")):
+        v = (_get_env(canon, legacy, env=env) or "").strip()
         if v and v.lower() != "none":
             return True
     import shutil as _shutil
@@ -528,10 +542,10 @@ def _candidate_paths(
         _add_hint(explicit)
         return out
 
-    q4_env = (env.get("YASAKANI_QWEN4_DLL") or "").strip()
+    q4_env = (_get_env("YSKN_QWEN4_DLL", "YASAKANI_QWEN4_DLL", env=env) or "").strip()
     if q4_env:
         _add_hint(q4_env)
-    main_env = (env.get("YASAKANI_DLL") or "").strip()
+    main_env = (_get_env("YSKN_DLL", "YASAKANI_DLL", env=env) or "").strip()
     if main_env:
         _add_hint(main_env)
 

@@ -51,6 +51,7 @@ from typing import List, Mapping, Optional, Sequence
 import numpy as np
 
 from ._mtmd import lib_name, to_bfloat16
+from .env_config import get_env
 
 __all__ = [
     "BACKEND_CUDA", "BACKEND_VK_MTMD", "VISION_BACKENDS", "ENV_BACKEND", "ENV_LLAMA_DIR", "ENV_DEVICE",
@@ -64,6 +65,9 @@ VISION_BACKENDS = (BACKEND_CUDA, BACKEND_VK_MTMD)
 ENV_BACKEND = "YASAKANI_Q4_VISION_BACKEND"
 ENV_LLAMA_DIR = "YASAKANI_VISION_VK_LLAMA_DIR"
 ENV_DEVICE = "YASAKANI_VISION_VK_DEVICE"
+ENV_BACKEND_CANON = "YSKN_Q4_VISION_BACKEND"
+ENV_LLAMA_DIR_CANON = "YSKN_VISION_VK_LLAMA_DIR"
+ENV_DEVICE_CANON = "YSKN_VISION_VK_DEVICE"
 
 OUT_DIM = 2048                       # Qwen4 vision features per image token (VISION_OUT_DIM of the engine)
 STRIDE_PX = 32                       # patch 16 x spatial merge 2: the runner hands over images whose sides are multiples of this
@@ -95,8 +99,8 @@ class VkMtmdOptions:
 
 
 def resolve_backend(value: Optional[str], env: Mapping[str, str] = os.environ) -> str:
-    """``--vision-backend`` (else ``$YASAKANI_Q4_VISION_BACKEND``, else ``cuda``), checked."""
-    raw = (value if value is not None else env.get(ENV_BACKEND, "")) or BACKEND_CUDA
+    """``--vision-backend`` (else ``$YSKN_Q4_VISION_BACKEND`` / ``$YASAKANI_Q4_VISION_BACKEND``, else ``cuda``), checked."""
+    raw = (value if value is not None else (get_env(ENV_BACKEND_CANON, ENV_BACKEND, env=env) or "")) or BACKEND_CUDA
     name = str(raw).strip().lower()
     if name not in VISION_BACKENDS:
         raise VkMtmdError("--vision-backend (or %s) must be one of %s (got %r)" % (ENV_BACKEND, ", ".join(VISION_BACKENDS), raw))
@@ -106,12 +110,13 @@ def resolve_backend(value: Optional[str], env: Mapping[str, str] = os.environ) -
 def resolve_options(llama_dir: Optional[str] = None, vk_device=None, *, threads: int = 4,
                     env: Mapping[str, str] = os.environ) -> VkMtmdOptions:
     """Options of ``vk-mtmd`` from the CLI values (``--vision-vk-llama-dir``, ``--vision-vk-device``), else the environment
-    (``$YASAKANI_VISION_VK_LLAMA_DIR``, ``$YASAKANI_VISION_VK_DEVICE``).  The library folder has no default; ``vk_device`` may
-    be an int index, ``"N"``, ``"VulkanN"``, part of a device description, or ``"auto"`` (see ``select_device``)."""
-    d = (llama_dir or env.get(ENV_LLAMA_DIR, "") or "").strip()
+    (``$YSKN_VISION_VK_LLAMA_DIR`` / ``$YASAKANI_VISION_VK_LLAMA_DIR``, ``$YSKN_VISION_VK_DEVICE`` / ``$YASAKANI_VISION_VK_DEVICE``).
+    The library folder has no default; ``vk_device`` may be an int index, ``"N"``, ``"VulkanN"``, part of a device description,
+    or ``"auto"`` (see ``select_device``)."""
+    d = (llama_dir or get_env(ENV_LLAMA_DIR_CANON, ENV_LLAMA_DIR, env=env) or "").strip()
     if not d:
         raise VkMtmdError("--vision-backend vk-mtmd needs the llama.cpp libraries: " + _HELP_LIBS)
-    dev = (str(vk_device) if vk_device is not None and str(vk_device).strip() else env.get(ENV_DEVICE, "") or "auto").strip()
+    dev = (str(vk_device) if vk_device is not None and str(vk_device).strip() else (get_env(ENV_DEVICE_CANON, ENV_DEVICE, env=env) or "auto")).strip()
     dev = dev or "auto"
     return VkMtmdOptions(llama_dir=os.path.abspath(d), device=dev, threads=max(1, int(threads)))
 

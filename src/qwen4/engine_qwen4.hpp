@@ -1607,6 +1607,7 @@ class EngineQwen4 {
   void add_steer(const std::string& steer_spec);
   void clear_steer();
   int steer_count() const noexcept { return steer_.count(); }
+  size_t steer_vram_bytes() const noexcept { return steer_.vram_bytes(); }
   void steer_stats(uint64_t* out_fired, uint64_t* out_total) const { steer_.stats(out_fired, out_total, st_); }
   void steer_reset_stats() { steer_.reset_stats(st_); }
   bool has_vision() const { return vision_ && vision_->is_loaded(); }
@@ -1644,6 +1645,8 @@ class EngineQwen4 {
   void verify_batch_logits(const int32_t* tokens, int32_t n,
                            float* logits_out, int32_t* argmax_out,
                            float* top1_val_out);
+  void verify_stage_m8(const int32_t* ids, int M, float* out_logits_opt, int32_t* out_argmax);
+  void verify_commit_m8(int n_commit);
   const HybridLookupStats& hybrid_lookup_stats() const { return hybrid_.stats(); }
   void print_hybrid_lookup_stats() const { hybrid_.print_stats(stdout); }
 
@@ -1758,6 +1761,9 @@ class EngineQwen4 {
                       bool allow_sh_overlap = true);
   Q4QsaRingSnapshot qsa_ring_snapshot(size_t qsa_idx) const;
   void ensure_verify_buffers();
+  void verify_stage_m8_impl(const int32_t* tokens, int32_t n,
+                            float* logits_out, int32_t* argmax_out,
+                            float* top1_val_out);
   void ensure_spec_sampling_host_buf();
   void apply_suppress_host(float* logits) const noexcept;
   int32_t argmax_unmasked_host(const float* logits) const noexcept;
@@ -2017,6 +2023,10 @@ class EngineQwen4 {
 
   cudaGraphExec_t commit_graph_ = nullptr;  // single device-parameterized parallel (target || dflash_kv) DAG!
 
+  bool staged_verify_active_ = false;
+  int staged_verify_pos0_ = 0;
+  int staged_verify_M_ = 0;
+  int32_t staged_verify_ids8_[8] = {};
   bool rdna4_counted_ = false;
   // 4-slot lightweight host-pinned non-KV recurrent checkpoint ring (slots 0..2: prompt boundaries; slot 3: rolling/pre-commit)
   std::array<RecurrentCheckpointSlot, kQ4CkptTotalSlots> ckpt_slots_{};

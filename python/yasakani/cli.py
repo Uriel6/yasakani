@@ -25,6 +25,7 @@ from . import gpu as gpus
 from . import loop_adapter
 from . import widecheck
 from ._native import NativeLib, YasakaniError, find_library, library_loaded, pci_bus_order
+from .env_config import get_env
 from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, is_qwen4_folder, lib_has_hf_inkling2, lib_has_loop, load_qwen4_suppress_tokens, suppress_fingerprint  # noqa: F401
 from .steer import parse_steer_spec, steer_specs_from_args, validate_steer_specs  # noqa: F401
 from .selfcheck import FORMAT as SELFCHECK_FORMAT
@@ -994,6 +995,27 @@ def _start_parallel(args, pack, eng, fmt, *, check: bool = True):
 def cmd_info(args) -> int:
     hooks = cli_common.hooks_from_cli_module(sys.modules[__name__])
 
+    if getattr(args, "dump_config", False):
+        d = _effective_model_dir(args)
+        family = None
+        model_id = None
+        if d:
+            try:
+                pack = ModelPack.load(d, hf_inkling2=True)
+                family = "inkling2_hf" if pack.is_hf_inkling2 else ("gemma4" if getattr(pack, "is_gemma4", False) else "qwen35")
+                model_id = pack.model_id
+            except Exception:
+                model_id = Path(d).name
+        payload = cli_common.build_dump_config(
+            args,
+            family=family,
+            model_id=model_id,
+            model_dir=d,
+            version=__version__,
+        )
+        cli_common.emit_dump_config(payload)
+        return 0
+
     def _engine_section(_found) -> bool:
         try:
             dll = find_library(args.dll)
@@ -1125,6 +1147,31 @@ def cmd_serve(args) -> int:
     conv_mib, conv_explicit = _resolve_serve_conv_cache_mib(args)  # likewise
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, default_max_tokens=args.default_max_tokens,
                        max_tokens_cap=args.max_tokens_cap, prefix_cache_mb=prefix_cache_mb, default_seed=default_seed)
+
+    if getattr(args, "dump_config", False):
+        d = _effective_model_dir(args)
+        family = None
+        model_id = None
+        if d:
+            try:
+                pack = ModelPack.load(d, hf_inkling2=True)
+                family = "inkling2_hf" if pack.is_hf_inkling2 else ("gemma4" if getattr(pack, "is_gemma4", False) else "qwen35")
+                model_id = pack.model_id
+            except Exception:
+                model_id = Path(d).name
+        if model_id:
+            cfg.model_id = model_id
+        payload = cli_common.build_dump_config(
+            args,
+            family=family,
+            model_id=model_id,
+            model_dir=d,
+            server_cfg=cfg,
+            resolved_extra={"opencc": getattr(args, "opencc", None)},
+            version=__version__,
+        )
+        cli_common.emit_dump_config(payload)
+        return 0
 
     def _setup(state, cur_cfg, base: str):
         sched = None
@@ -1728,6 +1775,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("info", help="check this computer, the engine library and (with --model-dir) a model folder")
     _add_model_dir_args(sp)
     sp.add_argument("--dll")
+    sp.add_argument("--dump-config", action="store_true", default=False,
+                    help="print resolved redacted configuration as JSON and exit")
     _add_qwen4_args(sp)
     sp.set_defaults(func=cmd_info)
 
@@ -1760,7 +1809,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_steer_args(sp)
     sp.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1: this computer only)")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT)
-    sp.add_argument("--api-key", default=os.environ.get("YASAKANI_API_KEY"), help="require this key (or set YASAKANI_API_KEY); needed for any non-local --host")
+    sp.add_argument("--api-key", default=get_env("YSKN_API_KEY", "YASAKANI_API_KEY"), help="require this key (or set YSKN_API_KEY / YASAKANI_API_KEY); needed for any non-local --host")
+    sp.add_argument("--dump-config", action="store_true", default=False,
+                    help="print resolved redacted configuration as JSON and exit without binding a socket or loading GPU weights")
     sp.add_argument("--default-max-tokens", type=int, default=32768, help="answer limit when a request does not give one")
     sp.add_argument("--max-tokens-cap", type=int, default=None, help="upper limit for any request")
     sp.add_argument("--seed", type=int, default=None,
