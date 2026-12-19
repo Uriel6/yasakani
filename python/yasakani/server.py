@@ -287,6 +287,99 @@ class ServerConfig:
         return not self.hf_inkling2
 
 
+class RequestLog:
+    """Opt-in per-request telemetry: with ``YASAKANI_REQUEST_LOG=1`` every chat request writes one ``yasakani-request {json}``
+    line to stderr after its answer (counts and timings including ttft_ms and loop_guard counts: never prompt text, headers,
+    keys or the client address).  Off (unset or 0) it writes nothing."""
+
+    CONV_CACHE_KEYS = ("saves", "restores", "exact_hits", "tokens_avoided", "dropped")
+
+    def __init__(self, enabled: bool):
+        self.enabled = bool(enabled)
+        self._lock = threading.Lock()
+        self._n = 0
+
+    @classmethod
+    def from_env(cls) -> "RequestLog":
+        return cls(os.environ.get("YASAKANI_REQUEST_LOG", "").strip() not in ("", "0"))
+
+    def begin(self, conv_cache_status: Optional[dict]) -> Optional["RequestRecord"]:
+        if not self.enabled:
+            return None
+        with self._lock:
+            self._n += 1
+            n = self._n
+        return RequestRecord(n, conv_cache_status)
+
+
+class RequestRecord:
+    """One request's telemetry, from its arrival to the end of its answer (see RequestLog)."""
+
+    def __init__(self, rid: int, conv_cache_status: Optional[dict]):
+        self.id = rid
+        self.t = time.time()
+        self._t0 = time.monotonic()
+        self._locked: Optional[float] = None
+        self._usage: Optional[Usage] = None
+        self._cc0 = conv_cache_status
+        self.outcome: Optional[str] = None                 # set on the way: "rejected" or "client_gone"
+
+    def locked(self) -> None:
+        if self._locked is None:
+            self._locked = time.monotonic()
+
+    def usage(self, u: Usage) -> None:
+        self._usage = u
+
+    def finish(self, status: str, conv_cache_status: Optional[dict], *, stream: bool) -> dict:
+        u = self._usage
+        if u is not None and u.queue_ms is not None:     # served by the scheduler (--parallel N): its wait for a stream slot
+            wait = round(float(u.queue_ms), 1)
+        elif self._locked is not None:                   # one request at a time: its wait for the generation lock
+            wait = round((self._locked - self._t0) * 1000.0, 1)
+        else:
+            wait = None
+        cc = None
+        if self._cc0 is not None and conv_cache_status is not None:
+            cc = {k: conv_cache_status.get(k, 0) - self._cc0.get(k, 0) for k in RequestLog.CONV_CACHE_KEYS}
+        num = (lambda v: v) if u is not None else (lambda v: None)
+        # No common first-token callback for all paths: use wait plus the first prompt reading, not all-stage prefill_ms.
+        ttft = round((wait or 0.0) + float(u.prompt_ms), 1) if u is not None else None
+        guard = ({k: u.loop_guard[k] for k in ("period", "run", "at", "tokens_before", "answer_tokens", "extra_tokens")
+                  if k in u.loop_guard and type(u.loop_guard[k]) is int} if u is not None and u.loop_guard is not None else None)
+        return dict(
+            id=self.id, t=round(self.t, 3), wait_ms=wait,
+            prompt_tokens=num(u and int(u.prompt_tokens)), cached_tokens=num(u and int(u.cached_tokens)),
+            new_tokens=num(u and int(u.prompt_tokens) - int(u.cached_tokens)),
+            prefill_ms=num(u and round(float(u.prefill_ms), 1)), gen_ms=num(u and round(float(u.gen_ms), 1)),
+            completion_tokens=num(u and int(u.completion_tokens)), reasoning_tokens=num(u and int(u.reasoning_tokens)),
+            total_ms=round((time.monotonic() - self._t0) * 1000.0, 1), status=status, finish=num(u and u.finish),
+            stream=bool(stream), conv_cache=cc, ttft_ms=ttft, loop_guard=guard,
+        )
+
+    def emit(self, status: str, conv_cache_status: Optional[dict], *, stream: bool) -> None:
+        line = "yasakani-request " + json.dumps(self.finish(status, conv_cache_status, stream=stream), separators=(",", ":"))
+        try:
+            sys.stderr.write(line + "\n")
+            sys.stderr.flush()
+        except Exception:                                    # noqa: BLE001 - telemetry never breaks a request
+            pass
+
+
+def _conv_cache_status(state: "ApiState") -> Optional[dict]:
+    """The single engine's conversation-cache counters (as /health shows them), or None."""
+    if state.sched is not None:
+        return None
+    q4cache = getattr(getattr(state.runner, "engine", None), "conv_cache", None)
+    if q4cache is None:
+        return None
+    try:
+        st = q4cache.status()
+    except Exception:                                        # noqa: BLE001
+        return None
+    return st if isinstance(st, dict) else None
+
+
 class ApiState:
     def __init__(self, cfg: ServerConfig, *, extensions: Optional[ExtensionRegistry] = None):
         self.cfg = cfg
@@ -296,6 +389,7 @@ class ApiState:
         self.sched = None                                   # serve --parallel N (N >= 2): the scheduler (yasakani.sched); None: gen_lock
         self.image_lock = threading.Lock()                  # with the scheduler: images are read and encoded one request at a time
         self.metrics = ServerMetrics()
+        self.request_log = RequestLog.from_env()            # YASAKANI_REQUEST_LOG=1: one telemetry line per chat request
         self.prefix_cache = PrefixCacheIndex(getattr(cfg, "prefix_cache_mb", DEFAULT_PREFIX_CACHE_MB))
         self.response_store = responses.ResponseStore()
         self.extensions: ExtensionRegistry = extensions if extensions is not None else default_extension_registry()
@@ -1020,7 +1114,10 @@ def make_handler(state: ApiState):
                 )
                 return
             state.metrics.on_request_start()
+            self._rl = state.request_log.begin(_conv_cache_status(state)) if state.request_log.enabled else None
             errored = True
+            outcome: Optional[str] = "rejected"
+            body = None
             try:
                 body = self._parse_json_body(runner, raw_body)
                 if body is None:
@@ -1039,9 +1136,19 @@ def make_handler(state: ApiState):
                     code = getattr(ex, "status_code", 400)
                     kind = "not_found_error" if code == 404 else "invalid_request_error"
                     return self._error(code, str(ex), kind, err_code=getattr(ex, "code", None))
+                outcome = None
                 errored = not self._chat(runner, body, params, resp_ctx=resp_ctx, anthropic_opts=anthropic_opts)
             finally:
                 state.metrics.on_request_end(errored=errored)
+                rec, self._rl = getattr(self, "_rl", None), None
+                if rec is not None:
+                    status = outcome or rec.outcome or ("error" if errored else "ok")
+                    rec.emit(status, _conv_cache_status(state), stream=isinstance(body, dict) and bool(body.get("stream")))
+
+        def _rl_note(self, outcome: str) -> None:
+            rec = getattr(self, "_rl", None)
+            if rec is not None and rec.outcome is None:
+                rec.outcome = outcome
 
         def _parse_json_body(self, runner: ChatRunner, raw_body: bytes) -> Optional[dict]:
             try:
@@ -1081,12 +1188,16 @@ def make_handler(state: ApiState):
             # lock: while an image is encoded (about 15 s at the default limit of 1,024 image tokens on a 16-core CPU) no other
             # request is served and nothing is sent to this client yet.
             with state.gen_lock:
+                if getattr(self, "_rl", None) is not None:
+                    self._rl.locked()
                 if self._client_gone():                          # it left while it waited: the engine (and the conversation it
                     self.close_connection = True                 # holds, which the conversation cache may continue) is not touched
+                    self._rl_note("client_gone")
                     return False
                 try:
                     prepared = runner.prepare_checked(params)        # before any header: a request that cannot be served gets a plain 400
                 except RequestError as ex:
+                    self._rl_note("rejected")
                     self._error(400, str(ex), err_code=getattr(ex, "code", None))
                     return False
                 except Exception as ex:                          # noqa: BLE001 - e.g. the image encoder failed: answer, do not drop
@@ -1314,6 +1425,7 @@ def make_handler(state: ApiState):
                 of reading it all again; any other engine (or a doubt) is reset as before.  The request's watchdog has stopped
                 (its ``with`` block is over) and a cancel it started must have returned, so that no late cancel reaches the
                 engine after the check; if it has not, the engine is reset."""
+                self._rl_note("client_gone")
                 if eng is None and ran[0]:
                     _keep = getattr(getattr(runner, "engine", None), "keep_after_disconnect", None)
                     if callable(_keep):
@@ -1405,6 +1517,8 @@ def make_handler(state: ApiState):
                 if prepared is not None:
                     state.prefix_cache.record(prepared[0])  # updates host-RAM prefix overlap metrics for /metrics
                 state.metrics.record_usage(u)
+                if getattr(self, "_rl", None) is not None:
+                    self._rl.usage(u)
                 responder.finish(u)
                 return True
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
