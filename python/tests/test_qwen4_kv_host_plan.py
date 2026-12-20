@@ -56,5 +56,30 @@ class KvHostVramTest(unittest.TestCase):
         self.assertAlmostEqual(plan.kv_host_saved_vram_mib(CTX, loop_passes=2, environ=env("all")), 1428.0, places=3)
 
 
+class KvHostPlanEnvironTest(unittest.TestCase):
+    ARGS = dict(vram_total_mib=24576, vram_free_mib=23000, ram_total_mib=65536, ram_avail_mib=50000,
+                max_ctx=CTX, host_expert_layers="off")
+
+    def plan_notes(self, process_env, supplied_env):
+        from unittest.mock import patch
+        with patch.dict("os.environ", process_env):
+            return plan.plan_qwen4(**self.ARGS, environ=supplied_env).notes
+
+    def test_plan_honors_supplied_environ(self):
+        notes = self.plan_notes(env("off"), env("all"))
+        self.assertTrue(any("1020 MiB of VRAM saved" in n for n in notes), notes)
+        notes = self.plan_notes(env("all"), env("off"))
+        self.assertFalse(any(n.startswith("KV host") for n in notes), notes)
+
+    def test_window_covering_the_context_has_no_note(self):
+        notes = self.plan_notes(env("off"), env("window:256K"))
+        self.assertFalse(any(n.startswith("KV host") for n in notes), notes)
+
+    def test_window_note(self):
+        notes = self.plan_notes(env("off"), env("window:32k"))
+        self.assertIn("KV host: RotG4 KV codes in pinned host RAM (1020 MiB), last 32768 positions also in VRAM, "
+                      "849 MiB of VRAM saved", notes)
+
+
 if __name__ == "__main__":
     unittest.main()
