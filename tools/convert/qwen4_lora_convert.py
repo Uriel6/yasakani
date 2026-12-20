@@ -91,7 +91,11 @@ def convert(config_path, tensor_path, output_path, *, source=None, source_revisi
     targets = config.get('target_modules')
     if not isinstance(targets, list) or not targets or any(x not in MODULES for x in targets):
         raise ValueError('unsupported target_modules: only q_proj, k_proj, v_proj, o_proj are supported')
-    for field in ('use_dora', 'rank_pattern', 'alpha_pattern', 'modules_to_save', 'lora_bias'):
+    for field in ('use_dora', 'rank_pattern', 'alpha_pattern', 'modules_to_save', 'lora_bias',
+                  'alora_invocation_tokens', 'layer_replication', 'target_parameters',
+                  'trainable_token_indices', 'use_qalora', 'use_bdlora', 'arrow_config',
+                  'astra_config', 'kasa_config', 'monteclora_config', 'velora_config',
+                  'megatron_config'):
         if config.get(field):
             raise ValueError(f'unsupported {field}')
     if config.get('bias', 'none') != 'none':

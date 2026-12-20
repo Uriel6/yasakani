@@ -26,7 +26,7 @@ python tools/convert/qwen4_lora_convert.py adapter-directory -o adapter.safetens
 # Alternatively, pass adapter_config.json and adapter_model.safetensors as two input paths.
 ```
 
-The output is an FP16 safetensors file with `yskn-q4-lora-v1` metadata, fused QSA q/k/v LoRA matrices and a separate o projection for each represented layer. Missing modules are zero-filled. Only QSA `q_proj`, `k_proj`, `v_proj`, and `o_proj` are supported for now; adapters targeting GDN, experts, or other modules and incompatible PEFT options are rejected. This converter does not modify the base model.
+The output is an FP16 safetensors file with `yskn-q4-lora-v1` metadata, fused QSA q/k/v LoRA matrices and a separate o projection for each represented layer. Missing modules are zero-filled. Only QSA `q_proj`, `k_proj`, `v_proj`, and `o_proj` are supported for now; adapters targeting GDN, experts, or other modules and incompatible PEFT options are rejected, including token-triggered LoRA, layer replication, target parameters, trainable tokens, QALoRA, BDLoRA, and Arrow, Astra, KaSA, MonteCLoRA, VeLoRA, and Megatron variant configs. Initialization-only options (LoftQ, CorDA, EVA, LoRA-GA) are accepted because inference is still plain LoRA. This converter does not modify the base model.
 
 ## What the conversion does
 

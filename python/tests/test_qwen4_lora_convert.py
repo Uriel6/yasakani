@@ -125,6 +125,69 @@ class ConvertTests(unittest.TestCase):
         self.assertIn('q/k/v/o', p.stdout)
         self.assertEqual(p.stderr, '')
 
+    def test_rejects_token_triggered_lora(self):
+        self.config['alora_invocation_tokens'] = [123, 456]
+        self.write_input()
+        out = self.root / 'alora.safetensors'
+        p = self.cli(self.root, '-o', out)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (
+            2, '', 'qwen4_lora_convert.py: error: unsupported alora_invocation_tokens\n',
+        ))
+        self.assertFalse(out.exists())
+
+    def test_rejects_unrepresentable_options(self):
+        cases = {
+            'alora_invocation_tokens': [123], 'layer_replication': [[0, 1]],
+            'target_parameters': ['weight'], 'trainable_token_indices': [123],
+            'use_qalora': True, 'use_bdlora': True,
+            **{field: {'enabled': True} for field in (
+                'arrow_config', 'astra_config', 'kasa_config', 'monteclora_config',
+                'velora_config', 'megatron_config')},
+        }
+        for field, value in cases.items():
+            with self.subTest(field=field):
+                self.config[field] = value
+                self.write_input()
+                out = self.root / f'{field}.safetensors'
+                p = self.cli(self.root, '-o', out)
+                self.assertEqual((p.returncode, p.stdout, p.stderr),
+                                 (2, '', f'qwen4_lora_convert.py: error: unsupported {field}\n'))
+                self.assertFalse(out.exists())
+                del self.config[field]
+
+    def test_init_only_options_convert(self):
+        # CorDA, EVA, LoRA-GA and LoftQ only choose initial weights; inference is plain LoRA.
+        self.config.update({
+            'corda_config': {'method': 'ipm'}, 'eva_config': {'rho': 2.0},
+            'lora_ga_config': {'bsz': 2}, 'loftq_config': {'loftq_bits': 4},
+            'init_lora_weights': 'eva',
+        })
+        self.write_input()
+        out = self.root / 'init-only.safetensors'
+        p = self.cli(self.root, '-o', out, '--source-revision', 'rev')
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, '', ''))
+        self.check_output(out)
+
+    def test_pi_shaped_defaults_convert(self):
+        self.config.update({
+            'alora_invocation_tokens': None, 'layer_replication': None,
+            'target_parameters': None, 'trainable_token_indices': None,
+            'use_qalora': False, 'use_bdlora': None,
+            **{field: None for field in (
+                'arrow_config', 'astra_config', 'corda_config', 'eva_config',
+                'kasa_config', 'lora_ga_config', 'monteclora_config',
+                'velora_config', 'megatron_config')},
+            'loftq_config': {}, 'init_lora_weights': True, 'qalora_group_size': 16,
+            'megatron_core': 'megatron.core', 'revision': None,
+            'layers_to_transform': None, 'layers_pattern': None,
+            'rank_pattern': {}, 'alpha_pattern': {},
+        })
+        self.write_input()
+        out = self.root / 'defaults.safetensors'
+        p = self.cli(self.root, '-o', out, '--source-revision', 'rev')
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, '', ''))
+        self.check_output(out)
+
     def test_rejections(self):
         cases = [
             ('target_modules', ['q_proj', 'in_proj_qkv'], 'target'),
