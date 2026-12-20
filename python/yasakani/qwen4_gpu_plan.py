@@ -408,7 +408,8 @@ def kv_bytes_per_token(kv_mode: int | str = KV_ROTG4, *, loop_passes: int = 1) -
     return _rp_kv_bytes_per_token(kv_mode, loop_passes=loop_passes)
 
 
-def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: int = 1) -> float:
+def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: int = 1,
+                   environ: Optional[Mapping[str, str]] = None) -> float:
     """Total cache + O(1) recurrent state VRAM in MiB for ``max_ctx`` tokens.
 
     Includes:
@@ -422,7 +423,7 @@ def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: 
     sidecar = ROTG4_SIDECAR_MIB if kv_mode in (KV_ROTG4, "rotg4") else 0.0
     vram = FIXED_GDN_PLE_MIB + sidecar + (int(max_ctx) * per_tok) / MIB
     if kv_mode in (KV_ROTG4, "rotg4"):
-        vram -= kv_host_saved_vram_mib(int(max_ctx), loop_passes=loop_passes)
+        vram -= kv_host_saved_vram_mib(int(max_ctx), loop_passes=loop_passes, environ=environ)
     return vram
 
 
@@ -519,12 +520,13 @@ def estimate_total_vram_mib(
     loop_passes: int = 1,
     ple_mode: int | str = "auto",
     ple_file_suffix: str = ".ple8",
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Tuple[float, float]:
     """Return ``(allocated_vram_mib, required_free_vram_mib_with_margin)``."""
     overhead, margin, _ = _runtime_and_margin_mib(total_vram_mib, os_name=os_name)
     alloc = (
         float(weights_mib)
-        + cache_vram_mib(max_ctx, kv_mode=kv_mode, loop_passes=loop_passes)
+        + cache_vram_mib(max_ctx, kv_mode=kv_mode, loop_passes=loop_passes, environ=environ)
         + addon_vram_mib(
             drafter=drafter,
             vision=vision,
@@ -781,6 +783,7 @@ def _choose_profile_and_ctx(
     loop_passes: int = 1,
     ple_mode: int | str = "auto",
     ple_file_suffix: str = ".ple8",
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Qwen4WeightProfile, int, float, List[str]]:
     notes: List[str] = []
     loop_n = normalize_loop_passes(loop_passes)
@@ -790,7 +793,7 @@ def _choose_profile_and_ctx(
         w_mib = float(weights_bytes) / MIB
         if requested_ctx is not None:
             alloc, req_free = estimate_total_vram_mib(
-                w_mib, requested_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
+                w_mib, requested_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
                 ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
@@ -807,7 +810,7 @@ def _choose_profile_and_ctx(
         )
         if ctx < min_ctx:
             _, need = estimate_total_vram_mib(
-                w_mib, min_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
+                w_mib, min_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
                 ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
@@ -823,7 +826,7 @@ def _choose_profile_and_ctx(
         w_mib = prof.weights_mib
         if requested_ctx is not None:
             _, req_free = estimate_total_vram_mib(
-                w_mib, requested_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
+                w_mib, requested_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
                 ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
@@ -840,7 +843,7 @@ def _choose_profile_and_ctx(
         )
         if ctx < min_ctx:
             _, need = estimate_total_vram_mib(
-                w_mib, min_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
+                w_mib, min_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
                 ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
@@ -869,7 +872,7 @@ def _choose_profile_and_ctx(
         p4 = PROFILES["P4"]
         need_ctx = requested_ctx or min_ctx
         _, need = estimate_total_vram_mib(
-            p4.weights_mib, need_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
+            p4.weights_mib, need_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
             total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
             ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
         )
@@ -1141,6 +1144,7 @@ def plan_qwen4(
             loop_passes=loop_n,
             ple_mode=ple_plan.mode_name,
             ple_file_suffix=ple_plan.file_suffix,
+            environ=environ,
         )
         notes.extend(vram_notes)
         overhead_mib, _, tight = _runtime_and_margin_mib(vram_total_mib, os_name=os_name)
@@ -1150,12 +1154,13 @@ def plan_qwen4(
     if (host_env_value is None and host_request != "off" and max_ctx is None
             and _host_expert_ctx_cap is not None and _host_expert_ctx_cap > 0):
         chosen_ctx = min(chosen_ctx, _host_expert_ctx_cap)
-    c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n)
-    _kvh_mode, _kvh_win = kv_host_setting()
-    if _kvh_mode != "off" and kv_code in (KV_ROTG4, "rotg4"):
-        notes.append(f"KV host: RotG4 KV codes in pinned host RAM ({kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n):.0f} MiB)"
+    c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n, environ=environ)
+    _kvh_mode, _kvh_win = kv_host_setting(environ)
+    _kvh_pinned = kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n, environ=environ)
+    if _kvh_pinned > 0 and kv_code in (KV_ROTG4, "rotg4"):
+        notes.append(f"KV host: RotG4 KV codes in pinned host RAM ({_kvh_pinned:.0f} MiB)"
                      + (f", last {_kvh_win} positions also in VRAM" if _kvh_mode == "window" else "")
-                     + f", {kv_host_saved_vram_mib(chosen_ctx, loop_passes=loop_n):.0f} MiB of VRAM saved")
+                     + f", {kv_host_saved_vram_mib(chosen_ctx, loop_passes=loop_n, environ=environ):.0f} MiB of VRAM saved")
     a_mib = addon_vram_mib(
         drafter=drafter,
         vision=resident_vision,
@@ -1184,7 +1189,7 @@ def plan_qwen4(
         layer_bytes = _host_expert_layer_bytes(weights_path)
         if host_request == "auto":
             _, required_free_mib = estimate_total_vram_mib(
-                w_mib, chosen_ctx, kv_mode=kv_code, drafter=drafter, vision=resident_vision,
+                w_mib, chosen_ctx, kv_mode=kv_code, environ=environ, drafter=drafter, vision=resident_vision,
                 total_vram_mib=vram_total_mib, os_name=os_name, loop_passes=loop_n,
             )
             host_free_mib = vram_free_mib if _host_expert_free_mib is None else _host_expert_free_mib
@@ -1233,7 +1238,7 @@ def plan_qwen4(
             cache_mib = cache_slots * max(layer_bytes[40 - host_n:]) / 256 / MIB
         if host_n > 0:
             pinned_mib = host_mib + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0) \
-                + kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n)
+                + kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n, environ=environ)
             if ram_avail_mib is None or pinned_mib + 2048 > ram_avail_mib:
                 available = f"{ram_avail_mib:.1f}" if ram_avail_mib is not None else "unknown"
                 raise Qwen4PlanError(
@@ -1423,6 +1428,7 @@ def plan_qwen4_auto_draft(
                     loop_passes=plan.loop_passes,
                     ple_mode=plan.ple.mode_name,
                     ple_file_suffix=plan.ple.file_suffix,
+                    environ=environ,
                 )
                 if req_with_margin <= cushioned_free + 1e-6:
                     plan.vram_free_gib = round(float(eff_free) / 1024.0, 2)
