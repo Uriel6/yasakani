@@ -30,7 +30,9 @@ class KvHostSettingTest(unittest.TestCase):
         self.assertEqual(plan.kv_host_setting(env("window:1024")), ("window", 1024))
 
     def test_rejects_what_the_engine_rejects(self):
-        for v in ("window:", "windowx", "window:3000", "window:512", "window:32m", "window:abc", "host", "2"):
+        for v in ("window:", "windowx", "window:3000", "window:512", "window:32m", "window:abc", "host", "2",
+                  "off ", " all", "window:+1024", "window: 1024", "window:\uff11\uff10\uff12\uff14",
+                  "window:1073741825", "window:99999999999k"):
             with self.subTest(v=v):
                 with self.assertRaises(ValueError):
                     plan.kv_host_setting(env(v))

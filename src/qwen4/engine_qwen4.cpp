@@ -908,18 +908,24 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       kv_host_mode_ = 1;
     } else if (v.rfind("window", 0) == 0) {
       kv_host_mode_ = 2;
-      long w = 65536;
+      long long w = 65536;
       if (v.size() > 6) {
-        char* end = nullptr;
-        const char* num = v.c_str() + 7;
-        if (v[6] != ':' || !*num) throw std::runtime_error("YSKN_Q4_KV_HOST: expected window or window:<positions>, got '" + v + "'");
-        w = std::strtol(num, &end, 10);
-        if (*end == 'k' || *end == 'K') { w *= 1024; ++end; }
-        if (*end != '\0') throw std::runtime_error("YSKN_Q4_KV_HOST: bad window size in '" + v + "'");
+        if (v[6] != ':' || v.size() == 7) throw std::runtime_error("YSKN_Q4_KV_HOST: expected window or window:<positions>, got '" + v + "'");
+        // ASCII digits only (no sign, no spaces), optional k/K suffix; same rule as qwen4_gpu_plan.kv_host_setting
+        size_t i = 7;
+        w = 0;
+        while (i < v.size() && v[i] >= '0' && v[i] <= '9') {
+          w = w * 10 + (v[i] - '0');
+          if (w > (1LL << 30)) throw std::runtime_error("YSKN_Q4_KV_HOST: bad window size in '" + v + "'");
+          ++i;
+        }
+        if (i == 7) throw std::runtime_error("YSKN_Q4_KV_HOST: bad window size in '" + v + "'");
+        if (i < v.size() && (v[i] == 'k' || v[i] == 'K')) { w *= 1024; ++i; }
+        if (i != v.size()) throw std::runtime_error("YSKN_Q4_KV_HOST: bad window size in '" + v + "'");
       }
       if (w < 1024 || (w & (w - 1)) != 0) throw std::runtime_error("YSKN_Q4_KV_HOST: the window must be a power of two >= 1024, got '" + v + "'");
-      kv_win_ = int(w);
-      if (kv_win_ >= max_ctx_) kv_host_mode_ = 0;  // the window would hold everything: same as off
+      if (w >= max_ctx_) kv_host_mode_ = 0;  // the window would hold everything: same as off
+      else kv_win_ = int(w);
     } else {
       throw std::runtime_error("YSKN_Q4_KV_HOST must be off, all or window[:<positions>], got '" + v + "'");
     }
@@ -6143,7 +6149,8 @@ uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
     if (!d) {
       std::memset(w, 0, bytes);
     } else if (bytes && ce == cudaSuccess) {
-      ce = cudaMemcpyAsync(w, d, bytes, cudaMemcpyDeviceToHost, st_);
+      // KV host: some segments are mapped host memory, so let UVA pick the direction
+      ce = cudaMemcpyAsync(w, d, bytes, kv_host_mode_ ? cudaMemcpyDefault : cudaMemcpyDeviceToHost, st_);
     }
     w += bytes;
   });
@@ -6182,7 +6189,8 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   const uint8_t* r = static_cast<const uint8_t*>(host) + sizeof(Q4StateHeader);
   cudaError_t ce = cudaSuccess;
   state_segments(!hd.logits_unavailable, [&](void* d, size_t bytes) {
-    if (d && bytes && ce == cudaSuccess) ce = cudaMemcpyAsync(d, r, bytes, cudaMemcpyHostToDevice, st_);
+    if (d && bytes && ce == cudaSuccess)
+      ce = cudaMemcpyAsync(d, r, bytes, kv_host_mode_ ? cudaMemcpyDefault : cudaMemcpyHostToDevice, st_);
     r += bytes;
   });
   const cudaError_t se = cudaStreamSynchronize(st_);  // the copies are over before the caller may reuse the buffer

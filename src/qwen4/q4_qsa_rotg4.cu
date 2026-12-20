@@ -3160,7 +3160,10 @@ __global__ void k_qsa_pointer(const float* q, const uint16_t* k_bf16, Q4RotG4Lay
   } else if (rotg4.rtag[slot] == pos + 1) {
     k = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.kring + (kh * Q4RotG4Layer::kRing + slot) * 256) + lane);
   } else {
-    k = rotg4_decode_8_bf16(rotg4.kp + idx * 128, rotg4.ks[idx], lane);
+    (void)idx;
+    const uint8_t *kpay, *vpay; const uint64_t *ksc, *vsc;
+    const size_t li = rotg4_kv_loc(rotg4, kh, pos, size_t(max_ctx), kpay, vpay, ksc, vsc);
+    k = rotg4_decode_8_bf16(kpay + li * 128, ksc[li], lane);
   }
   const float* v = q + (tap * 16 + head) * 256 + lane * 8;
   const uint32_t pairs[] = {k.x, k.y, k.z, k.w};
