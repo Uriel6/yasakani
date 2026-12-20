@@ -433,7 +433,7 @@ KV_HOST_CODE_BYTES_PER_POS_LAYER = 544
 
 def kv_host_setting(environ: Optional[Mapping[str, str]] = None) -> Tuple[str, int]:
     """("off" | "all" | "window", window positions) from YSKN_Q4_KV_HOST, same parsing as the engine."""
-    v = (os.environ if environ is None else environ).get("YSKN_Q4_KV_HOST", "").strip()
+    v = (os.environ if environ is None else environ).get("YSKN_Q4_KV_HOST", "")  # no strip: the engine reads it raw
     if v in ("", "0", "off"):
         return "off", 0
     if v in ("1", "all"):
@@ -446,7 +446,7 @@ def kv_host_setting(environ: Optional[Mapping[str, str]] = None) -> Tuple[str, i
                 raise ValueError(f"YSKN_Q4_KV_HOST: expected window or window:<positions>, got {v!r}")
             mult = 1024 if num[-1] in ("k", "K") else 1
             digits = num[:-1] if mult == 1024 else num
-            if not digits.isdigit():
+            if not digits or any(ch not in "0123456789" for ch in digits) or int(digits) > (1 << 30):
                 raise ValueError(f"YSKN_Q4_KV_HOST: bad window size in {v!r}")
             w = int(digits) * mult
         if w < 1024 or (w & (w - 1)) != 0:
