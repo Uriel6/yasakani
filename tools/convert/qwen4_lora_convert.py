@@ -98,6 +98,11 @@ def convert(config_path, tensor_path, output_path, *, source=None, source_revisi
                   'megatron_config'):
         if config.get(field):
             raise ValueError(f'unsupported {field}')
+    init = config.get('init_lora_weights', True)
+    if isinstance(init, str) and (init in ('olora', 'corda', 'loftq', 'lora_ga')
+                                  or init == 'pissa' or init.startswith('pissa_niter_')):
+        raise ValueError(f'unsupported init_lora_weights {init}: the adapter is relative to a '
+                         'modified base; re-save it with PEFT path_initial_model_for_weight_conversion')
     if config.get('bias', 'none') != 'none':
         raise ValueError('unsupported bias: expected none')
     rank = config.get('r')

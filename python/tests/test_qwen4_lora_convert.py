@@ -153,7 +153,31 @@ class ConvertTests(unittest.TestCase):
                 self.assertEqual((p.returncode, p.stdout, p.stderr),
                                  (2, '', f'qwen4_lora_convert.py: error: unsupported {field}\n'))
                 self.assertFalse(out.exists())
+                sentinel = b'pre-existing adapter must survive rejection'
+                out.write_bytes(sentinel)
+                p = self.cli(self.root / 'adapter_config.json',
+                             self.root / 'adapter_model.safetensors', '-o', out)
+                self.assertEqual((p.returncode, p.stdout, p.stderr),
+                                 (2, '', f'qwen4_lora_convert.py: error: unsupported {field}\n'))
+                self.assertEqual(out.read_bytes(), sentinel)
                 del self.config[field]
+
+    def test_rejects_residual_base_initializations(self):
+        # PiSSA, OLoRA, CorDA, LoftQ and LoRA-GA adapters are relative to a modified base
+        # unless PEFT re-saved them with path_initial_model_for_weight_conversion, which
+        # writes init_lora_weights=True.
+        for value in ('pissa', 'pissa_niter_16', 'olora', 'corda', 'loftq', 'lora_ga'):
+            with self.subTest(init_lora_weights=value):
+                self.config['init_lora_weights'] = value
+                self.write_input()
+                out = self.root / f'{value}.safetensors'
+                p = self.cli(self.root, '-o', out)
+                self.assertEqual((p.returncode, p.stdout), (2, ''))
+                self.assertEqual(p.stderr, (
+                    f'qwen4_lora_convert.py: error: unsupported init_lora_weights {value}: '
+                    'the adapter is relative to a modified base; re-save it with PEFT '
+                    'path_initial_model_for_weight_conversion\n'))
+                self.assertFalse(out.exists())
 
     def test_init_only_options_convert(self):
         # CorDA, EVA, LoRA-GA and LoftQ only choose initial weights; inference is plain LoRA.
