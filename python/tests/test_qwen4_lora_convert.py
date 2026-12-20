@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Public-interface tests for the CPU Qwen4 PEFT converter."""
+import importlib.util
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / 'tools/convert/qwen4_lora_convert.py'
+MODULES = ('q_proj', 'k_proj', 'v_proj', 'o_proj')
+SHAPES = {'q_proj': ((4, 2048), (8192, 4)), 'k_proj': ((4, 2048), (512, 4)),
+          'v_proj': ((4, 2048), (512, 4)), 'o_proj': ((4, 4096), (2048, 4))}
+
+
+def save(path, arrays, dtype='F32'):
+    header, payload = {}, bytearray()
+    for name, a in arrays.items():
+        a = np.asarray(a, dtype='<f4')
+        if dtype == 'BF16':
+            raw = (a.view('<u4') >> 16).astype('<u2').tobytes()
+        else:
+            raw = a.astype({'F32': '<f4', 'F16': '<f2'}[dtype]).tobytes()
+        header[name] = {'dtype': dtype, 'shape': list(a.shape), 'data_offsets': [len(payload), len(payload) + len(raw)]}
+        payload.extend(raw)
+    h = json.dumps(header).encode()
+    h += b' ' * (-len(h) % 8)
+    path.write_bytes(struct.pack('<Q', len(h)) + h + payload)
+
+
+def load(path):
+    raw = path.read_bytes()
+    n, = struct.unpack('<Q', raw[:8])
+    header = json.loads(raw[8:8+n])
+    result = {}
+    for name, desc in header.items():
+        if name == '__metadata__':
+            continue
+        assert desc['dtype'] == 'F16'
+        start, end = desc['data_offsets']
+        result[name] = np.frombuffer(raw[8+n+start:8+n+end], dtype='<f2').reshape(desc['shape'])
+    return header['__metadata__'], result
+
+
+class ConvertTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.config = {'base_model_name_or_path': 'Qwen/Qwen4-35B-A3B', 'r': 4,
+                       'lora_alpha': 8, 'target_modules': list(MODULES), 'bias': 'none'}
+        self.arrays = {}
+        for layer in (3, 7):
+            for i, module in enumerate(MODULES):
+                if layer == 7 and module == 'k_proj':
+                    continue
+                for part, shape in zip(('A', 'B'), SHAPES[module]):
+                    key = f'base_model.model.model.language_model.layers.{layer}.self_attn.{module}.lora_{part}.weight'
+                    self.arrays[key] = np.full(shape, (layer + i / 4 + (part == 'B') / 8) / 7, dtype=np.float32)
+
+    def write_input(self, dtype='F32'):
+        (self.root / 'adapter_config.json').write_text(json.dumps(self.config))
+        save(self.root / 'adapter_model.safetensors', self.arrays, dtype)
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, '-B', str(SCRIPT), *map(str, args)], capture_output=True, text=True)
+
+    def check_output(self, out, dtype='F32', rslora=False):
+        meta, got = load(out)
+        self.assertEqual(meta['format'], 'yskn-q4-lora-v1')
+        self.assertEqual(meta['base_model'], 'Qwen/Qwen4-35B-A3B')
+        self.assertEqual(meta['source'], str(self.root))
+        self.assertEqual(meta['source_revision'], 'rev')
+        self.assertEqual(int(meta['rank']), 4)
+        self.assertEqual(float(meta['lora_alpha']), 8)
+        self.assertEqual(float(meta['scale']), 4 if rslora else 2)
+        self.assertEqual(meta['use_rslora'].lower(), str(rslora).lower())
+        self.assertEqual(meta['layers'], '3,7')
+        self.assertEqual(set(meta['target_modules'].split(',')), set(MODULES))
+        names = {f'layers.{layer}.qsa_{kind}.lora_{part}' for layer in (3, 7) for kind in ('qkv', 'o') for part in ('a', 'b')}
+        self.assertEqual(set(got), names)
+        for layer in (3, 7):
+            for part, idx in (('A', 0), ('B', 1)):
+                blocks = []
+                for module in MODULES:
+                    shape = SHAPES[module][idx]
+                    key = next((k for k in self.arrays if f'layers.{layer}.' in k and f'.{module}.lora_{part}.' in k), None)
+                    a = self.arrays[key] if key else np.zeros(shape, dtype=np.float32)
+                    if dtype == 'BF16':
+                        a = ((a.view('<u4') >> 16) << 16).astype('<u4').view('<f4')
+                    blocks.append(a.astype('<f2'))
+                np.testing.assert_array_equal(got[f'layers.{layer}.qsa_qkv.lora_{part.lower()}'], np.concatenate(blocks[:3]))
+                np.testing.assert_array_equal(got[f'layers.{layer}.qsa_o.lora_{part.lower()}'], blocks[3])
+
+    def test_cli_f32_and_module_f16_bf16_prefixes(self):
+        self.write_input()
+        out = self.root / 'out.safetensors'
+        p = self.cli(self.root, '-o', out, '--source-revision', 'rev')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.check_output(out)
+        spec = importlib.util.spec_from_file_location('q4_lora', SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for dtype in ('F16', 'BF16'):
+            with self.subTest(dtype=dtype):
+                self.config['use_rslora'] = True
+                self.arrays = {k.replace('.language_model.layers.', '.layers.'): v for k, v in self.arrays.items()}
+                self.write_input(dtype)
+                mod.convert(self.root / 'adapter_config.json', self.root / 'adapter_model.safetensors', out,
+                            source=str(self.root), source_revision='rev')
+                self.check_output(out, dtype=dtype, rslora=True)
+        p = self.cli(self.root / 'adapter_config.json', self.root / 'adapter_model.safetensors', '-o', out, '--source-revision', 'rev')
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_help(self):
+        p = self.cli('--help')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('safetensors', p.stdout)
+        self.assertIn('q/k/v/o', p.stdout)
+        self.assertEqual(p.stderr, '')
+
+    def test_rejections(self):
+        cases = [
+            ('target_modules', ['q_proj', 'in_proj_qkv'], 'target'),
+            ('target_modules', ['in_proj_z'], 'target'),
+            ('target_modules', ['out_proj'], 'target'),
+            ('target_modules', ['experts'], 'target'),
+            ('target_modules', ['lm_head'], 'target'),
+            ('use_dora', True, 'dora'), ('rank_pattern', {'q_proj': 2}, 'rank_pattern'),
+            ('alpha_pattern', {'q_proj': 2}, 'alpha_pattern'), ('modules_to_save', ['lm_head'], 'modules_to_save'),
+            ('lora_bias', True, 'bias'), ('bias', 'all', 'bias'),
+            ('r', 8, 'rank'),
+        ]
+        for key, value, message in cases:
+            with self.subTest(key=key):
+                original = self.config.get(key)
+                self.config[key] = value
+                self.write_input()
+                out = self.root / f'{key}.safetensors'
+                p = self.cli(self.root, '-o', out)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertIn(message, p.stderr.lower())
+                self.assertFalse(out.exists())
+                if original is None:
+                    del self.config[key]
+                else:
+                    self.config[key] = original
+        key = next(iter(self.arrays))
+        original = self.arrays[key]
+        for value, message in [(original[:, :-1], 'shape'), (original[:-1], 'rank')]:
+            with self.subTest(message=message):
+                self.arrays[key] = value
+                self.write_input()
+                out = self.root / f'bad_{message}.safetensors'
+                p = self.cli(self.root, '-o', out)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertIn(message, p.stderr.lower())
+                self.assertFalse(out.exists())
+        self.arrays[key] = original
+        self.arrays['base_model.model.model.layers.3.self_attn.in_proj_z.lora_A.weight'] = original
+        self.write_input()
+        out = self.root / 'unsupported.safetensors'
+        p = self.cli(self.root, '-o', out)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn('target', p.stderr.lower())
+        self.assertFalse(out.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
