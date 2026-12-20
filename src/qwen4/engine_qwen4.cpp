@@ -369,6 +369,53 @@ void* EngineQwen4::alloc_gpu(size_t bytes) {
   return p;
 }
 
+void* EngineQwen4::alloc_kv(size_t bytes) {
+  if (kv_host_mode_ == 0) return alloc_gpu(bytes);
+  const size_t sz = std::max<size_t>(bytes, 256);
+  void* hp = nullptr;
+  const cudaError_t ae = cudaHostAlloc(&hp, sz, cudaHostAllocMapped);
+  if (ae != cudaSuccess) {
+    (void)cudaGetLastError();
+    throw std::runtime_error("YSKN_Q4_KV_HOST: cudaHostAlloc(" + std::to_string(sz) + " B) failed (" + cudaGetErrorString(ae) +
+                             "); " + std::to_string(kv_host_bytes_ >> 20) + " MiB of KV were already pinned. Free host RAM or "
+                             "raise the memlock limit.");
+  }
+  host_expert_allocs_.p.push_back(hp);  // same owner as the host expert codes: freed after a device sync
+  std::memset(hp, 0, sz);
+  void* dp = nullptr;
+  ck(cudaHostGetDevicePointer(&dp, hp, 0), "YSKN_Q4_KV_HOST cudaHostGetDevicePointer");
+  kv_host_bytes_ += sz;
+  return dp;
+}
+
+void EngineQwen4::alloc_kv_window(Q4RotG4Layer& r) {
+  if (kv_host_mode_ != 2) return;
+  r.win = kv_win_;
+  r.wkp = static_cast<uint8_t*>(alloc_gpu(size_t(2) * kv_win_ * 128));
+  r.wvp = static_cast<uint8_t*>(alloc_gpu(size_t(2) * kv_win_ * 128));
+  r.wks = static_cast<uint64_t*>(alloc_gpu(size_t(2) * kv_win_ * sizeof(uint64_t)));
+  r.wvs = static_cast<uint64_t*>(alloc_gpu(size_t(2) * kv_win_ * sizeof(uint64_t)));
+  r.wtag = static_cast<int32_t*>(alloc_gpu(size_t(kv_win_) * sizeof(int32_t)));
+  ck(cudaMemset(r.wtag, 0, size_t(kv_win_) * sizeof(int32_t)), "KV window tags");
+}
+
+void EngineQwen4::kv_window_refill(int p0, int p1) {
+  if (kv_host_mode_ != 2) return;
+  for (auto& lw : layers_) {
+    if (!lw.is_qsa || !lw.rotg4.enabled) continue;
+    launch_q4_rotg4_window_reset(lw.rotg4, st_);
+    launch_q4_rotg4_window_fill(lw.rotg4, p0, p1, st_);
+  }
+  for (auto& pass_slots : loop_slots_) {
+    for (auto& sl : pass_slots) {
+      if (!sl.is_qsa || !sl.rotg4.enabled) continue;
+      launch_q4_rotg4_window_reset(sl.rotg4, st_);
+      launch_q4_rotg4_window_fill(sl.rotg4, p0, p1, st_);
+    }
+  }
+  ck(cudaGetLastError(), "KV window refill");
+}
+
 float* EngineQwen4::upload_f32(const Yqk4Container& c, const std::string& name) {
   VramTag vt(name);
   const auto& e = c.entry(name);
@@ -853,6 +900,40 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     }
     host_expert_layers_ = int(v);
   }
+  if (const char* kh = std::getenv("YSKN_Q4_KV_HOST")) {
+    const std::string v(kh);
+    if (v.empty() || v == "0" || v == "off") {
+      kv_host_mode_ = 0;
+    } else if (v == "1" || v == "all") {
+      kv_host_mode_ = 1;
+    } else if (v.rfind("window", 0) == 0) {
+      kv_host_mode_ = 2;
+      long w = 65536;
+      if (v.size() > 6) {
+        char* end = nullptr;
+        const char* num = v.c_str() + 7;
+        if (v[6] != ':' || !*num) throw std::runtime_error("YSKN_Q4_KV_HOST: expected window or window:<positions>, got '" + v + "'");
+        w = std::strtol(num, &end, 10);
+        if (*end == 'k' || *end == 'K') { w *= 1024; ++end; }
+        if (*end != '\0') throw std::runtime_error("YSKN_Q4_KV_HOST: bad window size in '" + v + "'");
+      }
+      if (w < 1024 || (w & (w - 1)) != 0) throw std::runtime_error("YSKN_Q4_KV_HOST: the window must be a power of two >= 1024, got '" + v + "'");
+      kv_win_ = int(w);
+      if (kv_win_ >= max_ctx_) kv_host_mode_ = 0;  // the window would hold everything: same as off
+    } else {
+      throw std::runtime_error("YSKN_Q4_KV_HOST must be off, all or window[:<positions>], got '" + v + "'");
+    }
+    if (kv_host_mode_ && !use_rotg4_) throw std::runtime_error("YSKN_Q4_KV_HOST needs the RotG4 KV cache");
+#if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // the HIP RotG4 attention reads the full buffers directly and would ignore the VRAM window
+    if (kv_host_mode_ == 2) throw std::runtime_error("YSKN_Q4_KV_HOST=window is CUDA only; use all or off");
+#endif
+    if (kv_host_mode_) {
+      std::printf("[EngineQwen4] KV host: RotG4 KV codes in pinned mapped host RAM, %s\n",
+                  kv_host_mode_ == 1 ? "all positions" : ("last " + std::to_string(kv_win_) + " positions also in a VRAM window").c_str());
+      std::fflush(stdout);
+    }
+  }
   if (host_expert_layers_ > 0) {
     std::printf("[EngineQwen4] host expert layers: the routed-expert codes of layers %d..%d go to pinned mapped host RAM "
                 "(YSKN_Q4_HOST_EXPERT_LAYERS=%d)\n", L_ - host_expert_layers_, L_ - 1, host_expert_layers_);
@@ -866,18 +947,25 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
 #endif
     return alloc_gpu(size_t(heads) * size_t(group == 4 ? max_groups : max_ctx_) * row_bytes);
   };
+  // YSKN_Q4_KV_HOST: the RotG4 codes go to pinned mapped host RAM instead of VRAM (or the YSKN_Q4_DYNAMIC_KV pages,
+  // which then only map the sparse-index arrays).
+  auto kv_codes = [&](int heads, size_t row_bytes) -> void* {
+    if (kv_host_mode_) return alloc_kv(size_t(heads) * size_t(max_ctx_) * row_bytes);
+    return kv_array(heads, row_bytes);
+  };
   auto allocate_rotg4 = [&](Q4RotG4Layer& rot) {
     rot.enabled = true;
     rot.max_ctx = max_ctx_;
-    rot.kp = static_cast<uint8_t*>(kv_array(2, 128));
-    rot.vp = static_cast<uint8_t*>(kv_array(2, 128));
-    rot.ks = static_cast<uint64_t*>(kv_array(2, sizeof(uint64_t)));
-    rot.vs = static_cast<uint64_t*>(kv_array(2, sizeof(uint64_t)));
+    rot.kp = static_cast<uint8_t*>(kv_codes(2, 128));
+    rot.vp = static_cast<uint8_t*>(kv_codes(2, 128));
+    rot.ks = static_cast<uint64_t*>(kv_codes(2, sizeof(uint64_t)));
+    rot.vs = static_cast<uint64_t*>(kv_codes(2, sizeof(uint64_t)));
     rot.ksink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
     rot.vsink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
     rot.kring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
     rot.vring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
     rot.rtag = static_cast<int32_t*>(alloc_gpu(size_t(Q4RotG4Layer::kRing) * sizeof(int32_t)));
+    alloc_kv_window(rot);
   };
   int gi = 0, qi = 0;
   for (int i = 0; i < L_; ++i) {
@@ -2005,6 +2093,7 @@ void EngineQwen4::reset_state() {
       }
     }
   }
+  kv_window_refill(0, 0);  // KV host window: no position is valid after a reset
   if (loop_.on) {
     q4_loop_reset_state(loop_, st_);
   }
@@ -6106,6 +6195,8 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
     if (ce != cudaSuccess) throw std::runtime_error(std::string("state_restore CUDA: ") + cudaGetErrorString(ce) + " (engine reset)");
     throw std::runtime_error("state_restore: internal size mismatch (engine reset)");
   }
+  // KV host window: the restored codes are in host RAM; bring the newest ones back into the window
+  kv_window_refill(std::max(0, int(pos_) - kv_win_), int(pos_));
   rope_delta_ = 0;
   ple_ctx2_h_[0] = hd.ple_ctx2_0;
   ple_ctx2_h_[1] = hd.ple_ctx2_1;

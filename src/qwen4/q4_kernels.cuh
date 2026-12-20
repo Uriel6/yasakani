@@ -36,10 +36,22 @@ struct Q4RotG4Layer {
   uint16_t* vring = nullptr;
   int32_t* rtag = nullptr;
   int max_ctx = 0;
+  // YSKN_Q4_KV_HOST=window: kp/vp/ks/vs above live in pinned mapped host RAM (the full copy) and the last `win`
+  // positions also live in this VRAM window (slot = pos & (win-1), wtag[slot] = pos+1). win = 0: no window.
+  uint8_t* wkp = nullptr;
+  uint8_t* wvp = nullptr;
+  uint64_t* wks = nullptr;
+  uint64_t* wvs = nullptr;
+  int32_t* wtag = nullptr;
+  int win = 0;
   static constexpr int kSinks = 16;
   static constexpr int kRing = 512;
   static constexpr int kRingMask = 511;
 };
+
+// KV host window (q4_qsa_rotg4.cu): invalidate every slot, then copy positions [p0, p1) from host RAM into the window.
+void launch_q4_rotg4_window_reset(const Q4RotG4Layer& r, cudaStream_t s);
+void launch_q4_rotg4_window_fill(const Q4RotG4Layer& r, int p0, int p1, cudaStream_t s);
 
 // ---- Linear / Embed / MoE (`q4_linear_moe.cu`) ----
 void launch_q4_embed_broadcast(const Q4Weight& emb, const int32_t* d_ids, float* d_H, int T, cudaStream_t s);

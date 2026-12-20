@@ -151,7 +151,8 @@ __device__ __forceinline__ float block_fwht256(float x, float* sh256, bool inver
 }
 
 __device__ __forceinline__ void rotg4_encode_256(
-    float xr, uint8_t* dst_pay128, uint64_t* dst_scl) {
+    float xr, uint8_t* dst_pay128, uint64_t* dst_scl,
+    uint8_t* dst2_pay128 = nullptr, uint64_t* dst2_scl = nullptr) {
   __shared__ float s_gmax[8];
   __shared__ uint8_t s_q[256];
   __shared__ float s_err_g4[8], s_err_m4[8];
@@ -197,7 +198,11 @@ __device__ __forceinline__ void rotg4_encode_256(
   s_q[d] = uint8_t(mode ? q_m4 : q_g4);
   __syncthreads();
 
-  if (d < 128) dst_pay128[d] = uint8_t((s_q[2 * d + 1] << 4) | s_q[2 * d]);
+  if (d < 128) {
+    const uint8_t b = uint8_t((s_q[2 * d + 1] << 4) | s_q[2 * d]);
+    dst_pay128[d] = b;
+    if (dst2_pay128) dst2_pay128[d] = b;
+  }
   if (d == 0) {
     uint64_t pk = uint64_t(sv_b) | (uint64_t(mode) << 15);
     #pragma unroll
@@ -206,6 +211,7 @@ __device__ __forceinline__ void rotg4_encode_256(
       pk |= (uint64_t(rk) << (16 + 6 * k));
     }
     *dst_scl = pk;
+    if (dst2_scl) *dst2_scl = pk;
   }
 }
 
@@ -237,6 +243,23 @@ __device__ __forceinline__ uint4 rotg4_decode_8_bf16(
     return uint32_t(h0) | (uint32_t(h1) << 16);
   };
   return make_uint4(pair_bf(b4), pair_bf(b4 >> 8), pair_bf(b4 >> 16), pair_bf(b4 >> 24));
+}
+
+// Where the RotG4 codes of KV position kp (head kvh) are: the VRAM window when it holds kp, else the full buffers
+// (VRAM, or pinned mapped host RAM with YSKN_Q4_KV_HOST). stride = the per-head stride of the full buffers (max_ctx).
+__device__ __forceinline__ size_t rotg4_kv_loc(const Q4RotG4Layer& r, int kvh, int kp, size_t stride,
+                                              const uint8_t*& kpay, const uint8_t*& vpay,
+                                              const uint64_t*& ksc, const uint64_t*& vsc) {
+  if (r.win > 0) {
+    const int ws = kp & (r.win - 1);
+    if (q4_ldca_i32(r.wtag + ws) == kp + 1) {
+      const size_t i = size_t(kvh) * size_t(r.win) + size_t(ws);
+      kpay = r.wkp; vpay = r.wvp; ksc = r.wks; vsc = r.wvs;
+      return i;
+    }
+  }
+  kpay = r.kp; vpay = r.vp; ksc = r.ks; vsc = r.vs;
+  return size_t(kvh) * stride + size_t(kp);
 }
 
 // Exact Qwen4 Interleaved 3D MRoPE for 64 rotary dims (mrope_section = [11, 11, 10], mrope_interleaved = true):
@@ -355,9 +378,15 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
       rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = kbf;
       if (kh == 0 && d == 0) rotg4.rtag[rslot] = pos + 1;
 #endif
-      rotg4_encode_256(kr,
-                       rotg4.kp + (size_t(kh) * max_ctx + pos) * 128,
-                       rotg4.ks + (size_t(kh) * max_ctx + pos));
+      {
+        const size_t wi = rotg4.win ? (size_t(kh) * rotg4.win + (pos & (rotg4.win - 1))) : 0;
+        rotg4_encode_256(kr,
+                         rotg4.kp + (size_t(kh) * max_ctx + pos) * 128,
+                         rotg4.ks + (size_t(kh) * max_ctx + pos),
+                         rotg4.win ? rotg4.wkp + wi * 128 : nullptr,
+                         rotg4.win ? rotg4.wks + wi : nullptr);
+        if (rotg4.win && kh == 0 && d == 0) rotg4.wtag[pos & (rotg4.win - 1)] = pos + 1;
+      }
       if constexpr (UsePDL) q4_pdl_trigger();
     }
   } else if (blk < 20) {
@@ -381,9 +410,14 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
       const int rslot = pos & Q4RotG4Layer::kRingMask;
       rotg4.vring[(size_t(vh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = vbf;
 #endif
-      rotg4_encode_256(vr,
-                       rotg4.vp + (size_t(vh) * max_ctx + pos) * 128,
-                       rotg4.vs + (size_t(vh) * max_ctx + pos));
+      {
+        const size_t wi = rotg4.win ? (size_t(vh) * rotg4.win + (pos & (rotg4.win - 1))) : 0;
+        rotg4_encode_256(vr,
+                         rotg4.vp + (size_t(vh) * max_ctx + pos) * 128,
+                         rotg4.vs + (size_t(vh) * max_ctx + pos),
+                         rotg4.win ? rotg4.wvp + wi * 128 : nullptr,
+                         rotg4.win ? rotg4.wvs + wi : nullptr);
+      }
       if constexpr (UsePDL) q4_pdl_trigger();
     }
   } else if (blk < 24) {
@@ -1507,14 +1541,16 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
           kv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.kring + (size_t(kvh) * Q4RotG4Layer::kRing + rslot) * 256) + lane);
           vv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.vring + (size_t(kvh) * Q4RotG4Layer::kRing + rslot) * 256) + lane);
         } else {
+#if defined(YSKN_HIP_RDNA4)
           const uint64_t ks = q4_ldca_u64(rotg4.ks + kv_base + kp);
           const uint64_t vs = q4_ldca_u64(rotg4.vs + kv_base + kp);
-#if defined(YSKN_HIP_RDNA4)
           kv_u4 = rotg4_decode_8_bf16_shfl_hip(rotg4.kp + (kv_base + kp) * 128, ks, lane, r_lut_g4, r_lut_m4);
           vv_u4 = rotg4_decode_8_bf16_shfl_hip(rotg4.vp + (kv_base + kp) * 128, vs, lane, r_lut_g4, r_lut_m4);
 #else
-          kv_u4 = rotg4_decode_8_bf16(rotg4.kp + (kv_base + kp) * 128, ks, lane);
-          vv_u4 = rotg4_decode_8_bf16(rotg4.vp + (kv_base + kp) * 128, vs, lane);
+          const uint8_t *kpay, *vpay; const uint64_t *ksc, *vsc;
+          const size_t li = rotg4_kv_loc(rotg4, kvh, kp, size_t(max_ctx), kpay, vpay, ksc, vsc);
+          kv_u4 = rotg4_decode_8_bf16(kpay + li * 128, q4_ldca_u64(ksc + li), lane);
+          vv_u4 = rotg4_decode_8_bf16(vpay + li * 128, q4_ldca_u64(vsc + li), lane);
 #endif
         }
       }
@@ -1747,8 +1783,11 @@ __global__ void __launch_bounds__(128, 8) k_qsa_rotg4_decode_all_kv(
       ku = rotg4_decode_8_f16_shfl_hip(rotg4.kp + kv_idx * 128, q4_ldca_u64(rotg4.ks + kv_idx), lane, r_lut_g4, r_lut_m4);
       vu = rotg4_decode_8_f16_shfl_hip(rotg4.vp + kv_idx * 128, q4_ldca_u64(rotg4.vs + kv_idx), lane, r_lut_g4, r_lut_m4);
 #else
-      ku = rotg4_decode_8_bf16_smem(rotg4.kp + kv_idx * 128, q4_ldca_u64(rotg4.ks + kv_idx), lane, s_lut_g4, s_lut_m4);
-      vu = rotg4_decode_8_bf16_smem(rotg4.vp + kv_idx * 128, q4_ldca_u64(rotg4.vs + kv_idx), lane, s_lut_g4, s_lut_m4);
+      (void)kv_idx;
+      const uint8_t *kpay, *vpay; const uint64_t *ksc, *vsc;
+      const size_t li = rotg4_kv_loc(rotg4, kvh, kp, size_t(max_ctx), kpay, vpay, ksc, vsc);
+      ku = rotg4_decode_8_bf16_smem(kpay + li * 128, q4_ldca_u64(ksc + li), lane, s_lut_g4, s_lut_m4);
+      vu = rotg4_decode_8_bf16_smem(vpay + li * 128, q4_ldca_u64(vsc + li), lane, s_lut_g4, s_lut_m4);
 #endif
     }
   }
@@ -2687,8 +2726,10 @@ __global__ void __launch_bounds__(128, 4) k_qsa_attn_prefill_tc(
         const uint16_t* src = is_v ? rotg4.vring : rotg4.kring;
         return q4_ldca_u4(reinterpret_cast<const uint4*>(src + (size_t(kvh) * Q4RotG4Layer::kRing + rslot) * 256) + lane);
       }
-      const uint64_t sc = q4_ldca_u64((is_v ? rotg4.vs : rotg4.ks) + kv_base + kp);
-      const uint8_t* pay = (is_v ? rotg4.vp : rotg4.kp) + (kv_base + kp) * 128;
+      const uint8_t *kpay, *vpay; const uint64_t *ksc, *vsc;
+      const size_t li = rotg4_kv_loc(rotg4, kvh, kp, size_t(kv_stride), kpay, vpay, ksc, vsc);
+      const uint64_t sc = q4_ldca_u64((is_v ? vsc : ksc) + li);
+      const uint8_t* pay = (is_v ? vpay : kpay) + li * 128;
       return rotg4_decode_8_bf16_smem(pay, sc, lane, s_lut_g4, s_lut_m4);
     }
   };
@@ -2955,8 +2996,10 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_wmma(
         const uint16_t* src = is_v ? rotg4.vring : rotg4.kring;
         return q4_ldca_u4(reinterpret_cast<const uint4*>(src + (size_t(kvh) * Q4RotG4Layer::kRing + rslot) * 256) + lane);
       }
-      const uint64_t sc = q4_ldca_u64((is_v ? rotg4.vs : rotg4.ks) + kv_base + kp);
-      const uint8_t* pay = (is_v ? rotg4.vp : rotg4.kp) + (kv_base + kp) * 128;
+      const uint8_t *kpay, *vpay; const uint64_t *ksc, *vsc;
+      const size_t li = rotg4_kv_loc(rotg4, kvh, kp, size_t(kv_stride), kpay, vpay, ksc, vsc);
+      const uint64_t sc = q4_ldca_u64((is_v ? vsc : ksc) + li);
+      const uint8_t* pay = (is_v ? vpay : kpay) + li * 128;
       return rotg4_decode_8_bf16_smem(pay, sc, lane, s_lut_g4, s_lut_m4);
     }
   };
@@ -3376,6 +3419,33 @@ void launch_q4_qsa_attn(
     k_qsa_attn_combine_pdl<false><<<dim3(16, T), 256, 0, s>>>(
         part_m, part_l, part_o, gate, rotg4.enabled, n_splits, out4096, out4096_h);
   }
+}
+
+namespace {
+__global__ void k_q4_rotg4_window_fill(Q4RotG4Layer r, int p0, int p1) {
+  // one warp per (head, position): 32 lanes x 4 B = 128 B payload, lane 0 the scale
+  const int lane = threadIdx.x & 31;
+  const int pos = p0 + int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+  const int kvh = blockIdx.y;
+  if (pos >= p1) return;
+  const size_t src = size_t(kvh) * size_t(r.max_ctx) + size_t(pos);
+  const size_t dst = size_t(kvh) * size_t(r.win) + size_t(pos & (r.win - 1));
+  reinterpret_cast<uint32_t*>(r.wkp + dst * 128)[lane] = reinterpret_cast<const uint32_t*>(r.kp + src * 128)[lane];
+  reinterpret_cast<uint32_t*>(r.wvp + dst * 128)[lane] = reinterpret_cast<const uint32_t*>(r.vp + src * 128)[lane];
+  if (lane == 0) { r.wks[dst] = r.ks[src]; r.wvs[dst] = r.vs[src]; }
+  if (lane == 0 && kvh == 0) r.wtag[pos & (r.win - 1)] = pos + 1;
+}
+}  // namespace
+
+void launch_q4_rotg4_window_reset(const Q4RotG4Layer& r, cudaStream_t s) {
+  if (r.win <= 0 || !r.wtag) return;
+  cudaMemsetAsync(r.wtag, 0, size_t(r.win) * sizeof(int32_t), s);
+}
+
+void launch_q4_rotg4_window_fill(const Q4RotG4Layer& r, int p0, int p1, cudaStream_t s) {
+  if (r.win <= 0 || !r.wtag || p1 <= p0) return;
+  if (p1 - p0 > r.win) p0 = p1 - r.win;
+  k_q4_rotg4_window_fill<<<dim3((p1 - p0 + 3) / 4, 2), 128, 0, s>>>(r, p0, p1);
 }
 
 }  // namespace yskn_q4

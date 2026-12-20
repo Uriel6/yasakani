@@ -420,7 +420,62 @@ def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: 
         raise ValueError(f"max_ctx must be a positive integer, got {max_ctx!r}")
     per_tok = kv_bytes_per_token(kv_mode, loop_passes=loop_passes)
     sidecar = ROTG4_SIDECAR_MIB if kv_mode in (KV_ROTG4, "rotg4") else 0.0
-    return FIXED_GDN_PLE_MIB + sidecar + (int(max_ctx) * per_tok) / MIB
+    vram = FIXED_GDN_PLE_MIB + sidecar + (int(max_ctx) * per_tok) / MIB
+    if kv_mode in (KV_ROTG4, "rotg4"):
+        vram -= kv_host_saved_vram_mib(int(max_ctx), loop_passes=loop_passes)
+    return vram
+
+
+# YSKN_Q4_KV_HOST (off | all | window[:W]): the RotG4 KV codes (544 B per position and QSA layer) go to pinned mapped
+# host RAM; with window, the last W positions are also kept in VRAM (544 B + a 4 B tag per slot and layer).
+KV_HOST_CODE_BYTES_PER_POS_LAYER = 544
+
+
+def kv_host_setting(environ: Optional[Mapping[str, str]] = None) -> Tuple[str, int]:
+    """("off" | "all" | "window", window positions) from YSKN_Q4_KV_HOST, same parsing as the engine."""
+    v = (os.environ if environ is None else environ).get("YSKN_Q4_KV_HOST", "").strip()
+    if v in ("", "0", "off"):
+        return "off", 0
+    if v in ("1", "all"):
+        return "all", 0
+    if v.startswith("window"):
+        w = 65536
+        if len(v) > 6:
+            num = v[7:]
+            if v[6] != ":" or not num:
+                raise ValueError(f"YSKN_Q4_KV_HOST: expected window or window:<positions>, got {v!r}")
+            mult = 1024 if num[-1] in ("k", "K") else 1
+            digits = num[:-1] if mult == 1024 else num
+            if not digits.isdigit():
+                raise ValueError(f"YSKN_Q4_KV_HOST: bad window size in {v!r}")
+            w = int(digits) * mult
+        if w < 1024 or (w & (w - 1)) != 0:
+            raise ValueError(f"YSKN_Q4_KV_HOST: the window must be a power of two >= 1024, got {v!r}")
+        return "window", w
+    raise ValueError(f"YSKN_Q4_KV_HOST must be off, all or window[:<positions>], got {v!r}")
+
+
+def _qsa_layers(loop_passes: int) -> int:
+    n = max(1, int(loop_passes or 1))
+    return 10 + 4 * (n - 1)
+
+
+def kv_host_saved_vram_mib(max_ctx: int, *, loop_passes: int = 1, environ: Optional[Mapping[str, str]] = None) -> float:
+    mode, win = kv_host_setting(environ)
+    if mode == "off" or (mode == "window" and win >= max_ctx):
+        return 0.0
+    layers = _qsa_layers(loop_passes)
+    saved = layers * KV_HOST_CODE_BYTES_PER_POS_LAYER * int(max_ctx)
+    if mode == "window":
+        saved -= layers * (KV_HOST_CODE_BYTES_PER_POS_LAYER + 4) * int(win)
+    return saved / MIB
+
+
+def kv_host_pinned_mib(max_ctx: int, *, loop_passes: int = 1, environ: Optional[Mapping[str, str]] = None) -> float:
+    mode, win = kv_host_setting(environ)
+    if mode == "off" or (mode == "window" and win >= max_ctx):
+        return 0.0
+    return _qsa_layers(loop_passes) * KV_HOST_CODE_BYTES_PER_POS_LAYER * int(max_ctx) / MIB
 
 
 def cache_vram_gib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: int = 1) -> float:
@@ -1096,6 +1151,11 @@ def plan_qwen4(
             and _host_expert_ctx_cap is not None and _host_expert_ctx_cap > 0):
         chosen_ctx = min(chosen_ctx, _host_expert_ctx_cap)
     c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n)
+    _kvh_mode, _kvh_win = kv_host_setting()
+    if _kvh_mode != "off" and kv_code in (KV_ROTG4, "rotg4"):
+        notes.append(f"KV host: RotG4 KV codes in pinned host RAM ({kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n):.0f} MiB)"
+                     + (f", last {_kvh_win} positions also in VRAM" if _kvh_mode == "window" else "")
+                     + f", {kv_host_saved_vram_mib(chosen_ctx, loop_passes=loop_n):.0f} MiB of VRAM saved")
     a_mib = addon_vram_mib(
         drafter=drafter,
         vision=resident_vision,
@@ -1172,7 +1232,8 @@ def plan_qwen4(
                              f"({cache_request} asked)")
             cache_mib = cache_slots * max(layer_bytes[40 - host_n:]) / 256 / MIB
         if host_n > 0:
-            pinned_mib = host_mib + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0)
+            pinned_mib = host_mib + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0) \
+                + kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n)
             if ram_avail_mib is None or pinned_mib + 2048 > ram_avail_mib:
                 available = f"{ram_avail_mib:.1f}" if ram_avail_mib is not None else "unknown"
                 raise Qwen4PlanError(

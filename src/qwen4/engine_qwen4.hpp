@@ -1739,6 +1739,13 @@ class EngineQwen4 {
 
  private:
   void* alloc_gpu(size_t bytes);
+  // YSKN_Q4_KV_HOST (off | all | window[:W]): where the RotG4 KV codes of every QSA layer and loop slot live.
+  void* alloc_kv(size_t bytes);
+  void alloc_kv_window(Q4RotG4Layer& r);
+  void kv_window_refill(int p0, int p1);  // invalidate every window, then copy [p0, p1) from host RAM
+  int kv_host_mode_ = 0;     // 0 off, 1 all, 2 window
+  int kv_win_ = 0;           // window positions (power of two) when kv_host_mode_ == 2
+  size_t kv_host_bytes_ = 0; // pinned host RAM taken by the KV codes
   float* upload_f32(const Yqk4Container& c, const std::string& name);
   const int8_t* get_lnord_sign(int n, int offset);
   float* upload_f16_as_tau(const Yqk4Container& c, const std::string& sc_name, float gamma_K);
