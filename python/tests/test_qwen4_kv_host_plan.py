@@ -37,6 +37,14 @@ class KvHostSettingTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     plan.kv_host_setting(env(v))
 
+    def test_window_raw_size_boundary(self):
+        for v in ("window:1073741824", "window:1048576k"):
+            with self.subTest(v=v):
+                self.assertEqual(plan.kv_host_setting(env(v)), ("window", 1 << 30))
+                self.assertEqual(plan.kv_host_pinned_mib(CTX, environ=env(v)), 0)
+        with self.assertRaisesRegex(ValueError, "bad window size"):
+            plan.kv_host_setting(env("window:2147483648"))
+
 
 class KvHostVramTest(unittest.TestCase):
     def test_saved_and_pinned_mib(self):
