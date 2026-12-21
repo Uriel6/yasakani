@@ -85,6 +85,11 @@ ENV_CATALOG: Dict[str, EnvSpec] = {
         description="Qwen4 QSA KV cache representation (rotg4 or bf16)",
         default="rotg4",
     ),
+    "YSKN_Q4_KV_HOST": EnvSpec(
+        canonical="YSKN_Q4_KV_HOST",
+        description="Qwen4 RotG4 KV codes in pinned host RAM (off, all, window[:W])",
+        default="off",
+    ),
     "YSKN_DRAFT": EnvSpec(
         canonical="YSKN_DRAFT",
         legacy=("YASAKANI_DRAFT",),

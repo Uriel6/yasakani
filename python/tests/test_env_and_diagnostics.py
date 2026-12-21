@@ -41,6 +41,16 @@ from yasakani.extensions.systemone_ext import SystemOneExtension  # noqa: E402
 
 
 class EnvConfigUnificationTests(unittest.TestCase):
+    def test_qwen4_kv_host_catalog(self) -> None:
+        spec = env_config.ENV_CATALOG["YSKN_Q4_KV_HOST"]
+        self.assertEqual(spec.canonical, "YSKN_Q4_KV_HOST")
+        self.assertEqual(spec.legacy, ())
+        self.assertEqual(spec.default, "off")
+        self.assertEqual(spec.description, "Qwen4 RotG4 KV codes in pinned host RAM (off, all, window[:W])")
+        self.assertEqual(env_config.get_env_with_source("YSKN_Q4_KV_HOST", env={"YSKN_Q4_KV_HOST": "all"}),
+                         ("all", "YSKN_Q4_KV_HOST"))
+        self.assertNotEqual(env_config.get_env("YSKN_Q4_KV_HOST", env={"YASAKANI_Q4_KV_HOST": "all"}), "all")
+
     def test_get_env_priority_and_empty_fallback(self) -> None:
         env = {"YSKN_Q4_KV_MODE": "bf16", "YASAKANI_Q4_KV_MODE": "rotg4"}
         self.assertEqual(env_config.get_env("YSKN_Q4_KV_MODE", env=env), "bf16")
