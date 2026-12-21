@@ -90,6 +90,11 @@ ENV_CATALOG: Dict[str, EnvSpec] = {
         description="Inherited private Unix datagram descriptor for Qwen4 dynamic KV limits",
         secret=True,
     ),
+    "YSKN_Q4_KV_HOST": EnvSpec(
+        canonical="YSKN_Q4_KV_HOST",
+        description="Qwen4 RotG4 KV codes in pinned host RAM (off, all, window[:W])",
+        default="off",
+    ),
     "YSKN_DRAFT": EnvSpec(
         canonical="YSKN_DRAFT",
         legacy=("YASAKANI_DRAFT",),
