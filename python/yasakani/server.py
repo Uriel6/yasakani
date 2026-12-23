@@ -1227,6 +1227,8 @@ def make_handler(state: ApiState):
                 return self._error(400, "the request body is not valid JSON")
             if not isinstance(body, dict) or set(body) - {"slots"}:
                 return self._error(400, "the request body must be {\"slots\": N}")
+            if "slots" in body and body["slots"] in (0, None):      # 0 only means "report" inside the C API
+                return self._error(400, "slots must be a positive integer")
             # Never wait: a request can hold the engine for minutes, and the caller decides when to try again.
             if state.sched is not None or not state.gen_lock.acquire(blocking=False):
                 return self._error(409, "the engine is busy", "conflict")
