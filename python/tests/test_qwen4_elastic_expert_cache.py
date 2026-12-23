@@ -110,7 +110,7 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(post({})[1]["slots"], 512)
             self.assertEqual(post({"slots": 1024})[1]["slots"], 1024)
             self.assertEqual(post({"slots": 2048})[0], 507)
-            for bad in ({"slots": 3}, {"slots": "512"}, {"slot": 512}, [], "{"):
+            for bad in ({"slots": 0}, {"slots": 3}, {"slots": None}, {"slots": "512"}, {"slot": 512}, [], "{"):
                 self.assertEqual(post(bad)[0], 400, bad)
             self.assertEqual(post({})[1]["slots"], 1024)
             self.assertFalse(state.gen_lock.locked())
