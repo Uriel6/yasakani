@@ -1150,6 +1150,8 @@ def make_handler(state: ApiState):
             path = self.path.split("?", 1)[0]
             if cfg.decisions_only and not state.extensions.allows_decisions_only(path, state):
                 return self._error(404, "this model serves only /v1/systemone", "not_found", close=not self._drain())
+            if path == "/v1/expert-cache" and getattr(getattr(state.runner, "engine", None), "elastic_expert_cache", False):
+                return self._expert_cache()
             ext = state.extensions.match(path)
             if ext is None and path not in (
                 "/v1/chat/completions",
@@ -1213,6 +1215,32 @@ def make_handler(state: ApiState):
                 if rec is not None:
                     status = outcome or rec.outcome or ("error" if errored else "ok")
                     rec.emit(status, _conv_cache_status(state), stream=isinstance(body, dict) and bool(body.get("stream")))
+
+        def _expert_cache(self) -> None:
+            """Resize the elastic expert cache between requests: {"slots": N}; without slots, report it."""
+            raw_body, err_code, err_msg = self._read_post_body()
+            if err_code is not None:
+                return self._error(err_code, err_msg or "invalid request body", "invalid_request_error", close=True)
+            try:
+                body = json.loads(raw_body or b"{}")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return self._error(400, "the request body is not valid JSON")
+            if not isinstance(body, dict) or set(body) - {"slots"}:
+                return self._error(400, "the request body must be {\"slots\": N}")
+            # Never wait: a request can hold the engine for minutes, and the caller decides when to try again.
+            if state.sched is not None or not state.gen_lock.acquire(blocking=False):
+                return self._error(409, "the engine is busy", "conflict")
+            status, kind = 200, None
+            try:
+                out = state.runner.engine.expert_cache_control(body.get("slots", 0))
+            except ValueError as ex:
+                status, kind, out = 400, "invalid_request_error", str(ex)
+            except Exception as ex:                              # noqa: BLE001
+                refused = getattr(ex, "status", None) == -11     # not enough VRAM; the previous size still works
+                status, kind, out = (507, "insufficient_vram", str(ex)) if refused else (500, "server_error", str(ex))
+            finally:
+                state.gen_lock.release()                         # before the answer: the caller may ask again at once
+            return self._json(200, out) if kind is None else self._error(status, out[:500], kind)
 
         def _rl_note(self, outcome: str) -> None:
             rec = getattr(self, "_rl", None)

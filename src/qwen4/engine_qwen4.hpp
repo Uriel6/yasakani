@@ -1440,6 +1440,7 @@ struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_e
 #include "q4_state_blob.hpp"
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #include "q4_kv_vmm.hpp"
+#include "q4_elastic_pool.hpp"
 #endif
 #include <atomic>
 #include <cuda_runtime.h>
@@ -1696,6 +1697,12 @@ class EngineQwen4 {
   size_t kv_mapped_bytes() const;
   void set_kv_limit(int limit);
   void reserve_kv(int end);
+  // Resizable expert cache (YSKN_Q4_EXPERT_CACHE_MAX_SLOTS). Serialize with generation.
+  bool elastic_expert_cache() const;
+  int expert_cache_slots() const;
+  int expert_cache_capacity() const { return xcache_.S; }
+  size_t expert_cache_mapped_bytes() const;
+  void resize_expert_cache(int slots);
   int position() const { return pos_; }
   bool kv_is_rotg4() const { return use_rotg4_; }
   bool has_dflash2() const { return dflash_ != nullptr; }
@@ -1711,7 +1718,7 @@ class EngineQwen4 {
     return nq * (use_rotg4_ ? 576LL : 2112LL);
   }
   size_t vram_bytes() const {
-    return vram_alloc_ + kv_mapped_bytes() + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
+    return vram_alloc_ + kv_mapped_bytes() + expert_cache_mapped_bytes() + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
            loop_.adapter_bytes + loop_.scratch_bytes + steer_.vram_bytes()
 #if defined(YSKN_HIP_RDNA4)
            + head_screen_.vram_bytes()
@@ -1835,6 +1842,8 @@ class EngineQwen4 {
   int kv_limit_ = max_ctx_;  // max_ctx_ remains the immutable physical layout stride
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
   std::unique_ptr<Q4CudaKv> kv_pages_;
+  std::unique_ptr<Q4ElasticPools<Q4KvDevice>> xc_pools_;  // backing of xcache_.pool13/pool2 when resizable
+  std::vector<const uint4*> xc_host13_, xc_host2_;        // [M*256] host address of every cached expert
 #endif
   int num_sms_ = 128;
   int sm_major_ = 0, sm_minor_ = 0, warp_size_ = 32;
