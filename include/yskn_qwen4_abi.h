@@ -260,6 +260,17 @@ typedef struct yskn_q4_kv_info {
 } yskn_q4_kv_info;
 YSKN_Q4_API int32_t         yskn_q4_kv_control(yskn_q4_engine* e, int32_t limit, int32_t reserve_to,
                                                yskn_q4_kv_info* out);
+/* Resizable expert cache (YSKN_Q4_EXPERT_CACHE_MAX_SLOTS, CUDA). Serialize with generation. slots = 0: snapshot;
+   16..capacity: back that many slots. ERR_KV_RESERVE = growth refused, the previous size still works. Engines without
+   it return ERR_UNSUPPORTED. */
+typedef struct yskn_q4_expert_cache_info {
+  int32_t capacity;        /* Most slots this engine can back. */
+  int32_t slots;           /* Slots backed now. */
+  uint64_t mapped_bytes;   /* VRAM behind them, including page padding. */
+  uint64_t vram_bytes;     /* Engine accounting, including mapped_bytes. */
+} yskn_q4_expert_cache_info;
+YSKN_Q4_API int32_t         yskn_q4_expert_cache_control(yskn_q4_engine* e, int32_t slots,
+                                                         yskn_q4_expert_cache_info* out);
 
 /* Thread-safe request to abort an in-flight prefill/step_draft at the next chunk boundary. */
 YSKN_Q4_API int32_t         yskn_q4_cancel(yskn_q4_engine* e);

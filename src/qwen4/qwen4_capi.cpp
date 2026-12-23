@@ -404,6 +404,26 @@ YSKN_Q4_API int32_t yskn_q4_kv_control(yskn_q4_engine* e, int32_t limit, int32_t
   }
 }
 
+YSKN_Q4_API int32_t yskn_q4_expert_cache_control(yskn_q4_engine* e, int32_t slots, yskn_q4_expert_cache_info* out) {
+  clear_err();
+  if (!e || !e->eng || !out) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid expert cache arguments");
+  auto& engine = *e->eng;
+  if (!engine.elastic_expert_cache()) return set_err(YSKN_Q4_ERR_UNSUPPORTED, "The expert cache is not resizable");
+  if (slots && (slots < 16 || slots > engine.expert_cache_capacity()))
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Expert cache slots out of range");
+  try {
+    if (slots) {
+      if (cudaSetDevice(e->device) != cudaSuccess) return set_err(YSKN_Q4_ERR_CUDA, "Cannot select expert cache device");
+      engine.resize_expert_cache(slots);
+    }
+    *out = {engine.expert_cache_capacity(), engine.expert_cache_slots(), engine.expert_cache_mapped_bytes(),
+            engine.vram_bytes()};
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
 YSKN_Q4_API int32_t yskn_q4_cancel(yskn_q4_engine* e) {
   if (!e || !e->eng) return YSKN_Q4_ERR_INVALID_ARG;
   e->eng->request_cancel();

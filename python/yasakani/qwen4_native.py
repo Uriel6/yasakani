@@ -282,6 +282,15 @@ class Qwen4Info(C.Structure):
     ]
 
 
+class Qwen4ExpertCacheInfo(C.Structure):
+    _fields_ = [
+        ("capacity", C.c_int32),
+        ("slots", C.c_int32),
+        ("mapped_bytes", C.c_uint64),
+        ("vram_bytes", C.c_uint64),
+    ]
+
+
 class Qwen4KvInfo(C.Structure):
     _fields_ = [
         ("capacity", C.c_int32),
@@ -362,6 +371,7 @@ VISION_SIGNATURES: Dict[str, Tuple[list, Any]] = {
 
 KV_SIGNATURES = {
     "yskn_q4_kv_control": ([P, I32, I32, C.POINTER(Qwen4KvInfo)], I32),
+    "yskn_q4_expert_cache_control": ([P, I32, C.POINTER(Qwen4ExpertCacheInfo)], I32),
 }
 
 OPTIONAL_SIGNATURES: Dict[str, Tuple[list, Any]] = {
@@ -944,6 +954,11 @@ class Qwen4Engine:
         self.dynamic_kv = os.environ.get("YSKN_Q4_DYNAMIC_KV") == "1"
         if self.dynamic_kv and "yskn_q4_kv_control" not in self._f:
             raise Qwen4Error("YSKN_Q4_DYNAMIC_KV requires a dynamic-KV CUDA library")
+        # True once the engine reports a cache that expert_cache_control can resize.
+        self.elastic_expert_cache = False
+        elastic_requested = os.environ.get("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS", "0") not in ("", "0")
+        if elastic_requested and "yskn_q4_expert_cache_control" not in self._f:
+            raise Qwen4Error("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS requires a CUDA library with a resizable expert cache")
 
         kv_code = KV_ROTG4 if kv_mode in (KV_ROTG4, "rotg4") else (KV_BF16 if kv_mode in (KV_BF16, "bf16") else int(kv_mode))
         ple_code = PLE_MODE_BY_NAME[ple_mode] if isinstance(ple_mode, str) else int(ple_mode)
@@ -1007,6 +1022,12 @@ class Qwen4Engine:
 
             if self.dynamic_kv:
                 self.kv_control()
+            if elastic_requested:
+                info = Qwen4ExpertCacheInfo()
+                # Without layers in host RAM there is no expert cache: not an error.
+                self.elastic_expert_cache = (
+                    self._f["yskn_q4_expert_cache_control"](self._handle, 0, C.byref(info)) == STATUS_OK
+                )
             self._logits_buf = np.empty(self.vocab_size, dtype=np.float32)
         except Exception:
             self.close()
@@ -1033,6 +1054,27 @@ class Qwen4Engine:
             self.max_ctx = info.limit
             self.vram_bytes = info.vram_bytes
             return {"capacity": info.capacity, "limit": info.limit, "position": info.position,
+                    "mapped_bytes": info.mapped_bytes, "vram_bytes": info.vram_bytes}
+
+    def expert_cache_control(self, slots: int = 0) -> dict[str, int]:
+        """Report the resizable expert cache, or back ``slots`` of it. A refused growth keeps the previous size."""
+        if not self.elastic_expert_cache:
+            raise Qwen4Error("the expert cache is not resizable")
+        if isinstance(slots, bool) or not isinstance(slots, int) or not (slots == 0 or 16 <= slots <= 65536):
+            raise ValueError("expert cache slots must be 0 or 16..65536")
+        with self._lock:
+            self._need_open()
+            info = Qwen4ExpertCacheInfo()
+            rc = self._f["yskn_q4_expert_cache_control"](self._handle, slots, C.byref(info))
+            if rc != STATUS_OK:
+                msg = f"expert cache control failed ({rc}): {self.lib.last_error()}"
+                if rc == STATUS_ERR_KV_RESERVE:
+                    raise KvReservationError(msg, status=rc)
+                if rc == STATUS_ERR_INVALID_ARG:
+                    raise ValueError(msg)
+                raise Qwen4Error(msg, status=rc)
+            self.vram_bytes = info.vram_bytes
+            return {"capacity": info.capacity, "slots": info.slots,
                     "mapped_bytes": info.mapped_bytes, "vram_bytes": info.vram_bytes}
 
     def _need_open(self, *, for_reset: bool = False) -> None:
