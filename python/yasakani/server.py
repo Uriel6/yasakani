@@ -18,6 +18,8 @@
   against the schema), and a reply cut by max_tokens before the call has none.
 * ``thinking_budget`` (a request field; the default comes from the environment variable YASAKANI_THINKING_BUDGET, 0 = no limit):
   when the thinking has taken that many tokens it is closed and the model goes on to the answer.
+* ``steer`` (a request field, Qwen4): the name of a steering profile of the environment variable YASAKANI_STEER_PROFILES
+  (``NAME=FILE[:scale=S,attn=A,ffn=F]``, separated by ``;``).  It applies to that request only; the others keep ``--steer``.
 * Optional still-image input through ``image_url`` (Qwen3.8: configure --mmproj, --llama-dir and --vision-model; Inkling-2 Mini:
   on by itself when the model folder has its image tower, ``--vision off`` turns it off; the Linux
   engine of the published folder encodes on the GPU as well).  ``/v1/models`` says whether the model
@@ -264,6 +266,7 @@ class ServerConfig:
         self.prefix_cache_mb = max(0, int(prefix_cache_mb))
         self.default_seed = None if default_seed is None else int(default_seed)
         self.steer_specs: Tuple[str, ...] = tuple(str(x) for x in (steer_specs or ()))
+        self.steer_profiles: Dict[str, Tuple[str, ...]] = {}   # the steering a request may choose by name (its field ``steer``)
         self.decisions_only = False
         if default_thinking_budget is None:               # no command-line option yet: the starter of the harness sets the variable
             try:
@@ -460,6 +463,11 @@ class ApiState:
         self.response_store = responses.ResponseStore()
         self.extensions: ExtensionRegistry = extensions if extensions is not None else default_extension_registry()
 
+    def select_steer(self, name: Optional[str] = None) -> None:
+        """Give the engine the steering of the request about to run (the caller holds ``gen_lock``)."""
+        if self.cfg.steer_profiles:
+            self.runner.engine.select_steer(self.cfg.steer_specs if name is None else self.cfg.steer_profiles[name])
+
 
 class SingleServer(ThreadingHTTPServer):
     allow_reuse_address = False                              # Windows: SO_REUSEADDR would let two servers share one port
@@ -587,6 +595,17 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False, *,
         response_format=response_format,
         parallel_tool_calls=True if parallel_tc is None else parallel_tc,
         include_generation_details=body.get("include_generation_details") is True)
+
+
+def parse_steer(body: dict, cfg: ServerConfig) -> Optional[str]:
+    """The steering profile a request names in ``steer``, or None for the server's own steering."""
+    name = body.get("steer")
+    if name is None:
+        return None
+    if not isinstance(name, str) or name not in cfg.steer_profiles:
+        raise RequestError("steer must be the name of a steering profile of this server (%s)"
+                           % (", ".join(sorted(cfg.steer_profiles)) or "it has none"))
+    return name
 
 
 def seeded_tool_call_id(seed: int, index: int = 0, *, turn_salt: Optional[int] = None) -> str:
@@ -871,6 +890,8 @@ def model_json(state: "ApiState") -> dict:
         obj["loop_think_only"] = state.cfg.loop_think_only
     if getattr(state.cfg, "steer_specs", ()):
         obj["steer"] = [steer.sanitize_steer_spec(s) for s in state.cfg.steer_specs]
+    if state.cfg.steer_profiles:
+        obj["steer_profiles"] = sorted(state.cfg.steer_profiles)
     return obj
 
 
@@ -1200,6 +1221,7 @@ def make_handler(state: ApiState):
                         params, resp_ctx = responses.parse_request(body, cfg, state.response_store, images=images)
                     else:
                         params = parse_chat_request(body, cfg, images=images)
+                    params.steer = parse_steer(body, cfg)
                 except RequestError as ex:
                     code = getattr(ex, "status_code", 400)
                     kind = "not_found_error" if code == 404 else "invalid_request_error"
@@ -1265,6 +1287,7 @@ def make_handler(state: ApiState):
                     self._rl_note("client_gone")
                     return False
                 try:
+                    state.select_steer(params.steer)
                     prepared = runner.prepare_checked(params)        # before any header: a request that cannot be served gets a plain 400
                 except RequestError as ex:
                     self._rl_note("rejected")

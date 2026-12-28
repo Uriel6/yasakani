@@ -33,7 +33,8 @@ Policy (the one of the --parallel conversation cache of the Qwen3.8 engine):
 - the limit counts the capacity of every buffer the cache holds (saved and free), allocated in steps of ``grain`` bytes;
 - a new save drops the saved versions it covers (whose tokens are a prefix of its own), then the oldest saved ones until it fits;
   the conversation about to be restored is never dropped, and when it is in the way the new save is skipped;
-- a blob the engine refuses, or whose restore fails, is dropped.
+- a blob the engine refuses, or whose restore fails, is dropped;
+- a conversation read under other engine settings (``select``) is never found, nor dropped as covered: it waits for them.
 """
 from __future__ import annotations
 
@@ -51,6 +52,7 @@ class SavedConversation:
     buf: Any                 # the engine's host_buffer()
     n: int                   # bytes of the blob in ``buf``
     last_pred: Optional[int]
+    key: str = ""            # the engine settings it was read with (:meth:`ConvCache.select`)
 
 
 ENGINE_CONTRACT: Tuple[str, ...] = ("supports_state", "state_bytes", "host_buffer", "save_state", "restore_state",
@@ -76,6 +78,7 @@ class ConvCache:
         self.grain = int(grain)
         self._saved: List[SavedConversation] = []           # oldest first
         self._pool: List[Any] = []                          # free buffers, kept for the next save
+        self._key = ""                                      # the engine settings in use now (select)
         self.stats: Dict[str, float] = dict(saves=0, restores=0, exact_hits=0, tokens_avoided=0, dropped=0, skipped_full=0,
                                             save_errors=0, restore_errors=0, save_s=0.0, restore_s=0.0)
 
@@ -99,6 +102,11 @@ class ConvCache:
             b.free()
         self._saved, self._pool = [], []
 
+    def select(self, key: str) -> None:
+        """Name the engine settings in use from now on (such as its steering).  Conversations saved under other settings stay
+        saved, but serve no prompt until their settings are selected again."""
+        self._key = str(key)
+
     def invalidate(self) -> None:
         """Drop all saved conversation entries (returning buffers to the free pool) when active engine state changes."""
         for s in list(self._saved):
@@ -119,7 +127,7 @@ class ConvCache:
         n_ids = len(ids)
         for s in self._saved:
             k = len(s.tokens)
-            if k <= n_ids and (best is None or k > len(best.tokens)) and tuple(ids[:k]) == s.tokens:
+            if s.key == self._key and k <= n_ids and (best is None or k > len(best.tokens)) and tuple(ids[:k]) == s.tokens:
                 best = s
         return best
 
@@ -178,7 +186,8 @@ class ConvCache:
             return False
         covered = [
             s for s in self._saved
-            if s is not protect and len(s.tokens) <= len(tokens) and tokens[:len(s.tokens)] == s.tokens
+            if s is not protect and s.key == self._key and len(s.tokens) <= len(tokens)
+            and tokens[:len(s.tokens)] == s.tokens
         ]
         t0 = time.perf_counter()
         buf = None
@@ -199,7 +208,7 @@ class ConvCache:
         for s in covered:
             if s in self._saved:
                 self._drop(s)
-        self._saved.append(SavedConversation(tokens, buf, int(n), last_pred))
+        self._saved.append(SavedConversation(tokens, buf, int(n), last_pred, self._key))
         self.stats["saves"] += 1
         self.stats["save_s"] += time.perf_counter() - t0
         return True

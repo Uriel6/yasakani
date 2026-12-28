@@ -577,6 +577,11 @@ def open_stack(args, *, warm: bool = True):
             if not Qwen4NativeLib(getattr(args, "dll", None)).supports_steer:
                 raise YasakaniError("this Qwen4 engine library does not support directional steering (yskn_q4_add_steer)")
     args.steer_specs = steer_specs
+    args.steer_profiles = c.steer_profiles_from_env() if cmd == "serve" else {}
+    for profile_specs in args.steer_profiles.values():
+        c.validate_steer_specs(profile_specs)
+    if args.steer_profiles and not Qwen4NativeLib(getattr(args, "dll", None)).supports_steer:
+        raise YasakaniError("this Qwen4 engine library does not support directional steering (yskn_q4_add_steer)")
 
     tok_root = root
     if not (root / "tiktoken.model").is_file() and info.get("tokenizer") is not None:
@@ -1096,6 +1101,9 @@ def cmd_serve(args) -> int:
         info, eng, _fmt, runner, cur_plan = _resolve("_qwen4_open_stack", open_stack)(args, warm=not args.no_warmup)
         cur_cfg.model_id = info["model_id"]
         cur_cfg.steer_specs = tuple(getattr(args, "steer_specs", ()) or ())
+        cur_cfg.steer_profiles = dict(getattr(args, "steer_profiles", None) or {})
+        if cur_cfg.steer_profiles:
+            h.say("steer:   profiles a request may choose: %s" % ", ".join(sorted(cur_cfg.steer_profiles)))
         li = getattr(args, "loop_info", None) or {}
         note = setup_conv_cache(eng, conv_cache_mib, loop_passes=int(li.get("passes", 1)))
         if note and (conv_explicit or getattr(eng, "conv_cache", None) is not None):
