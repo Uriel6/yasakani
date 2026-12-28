@@ -463,10 +463,11 @@ class ApiState:
         self.response_store = responses.ResponseStore()
         self.extensions: ExtensionRegistry = extensions if extensions is not None else default_extension_registry()
 
-    def select_steer(self, name: Optional[str] = None) -> None:
+    def select_steer(self, name: Optional[str] = None, prompt_ids: Sequence[int] = ()) -> None:
         """Give the engine the steering of the request about to run (the caller holds ``gen_lock``)."""
         if self.cfg.steer_profiles:
-            self.runner.engine.select_steer(self.cfg.steer_specs if name is None else self.cfg.steer_profiles[name])
+            specs = self.cfg.steer_specs if name is None else self.cfg.steer_profiles[name]
+            self.runner.engine.select_steer(specs, prompt_ids)
 
 
 class SingleServer(ThreadingHTTPServer):
@@ -1215,13 +1216,14 @@ def make_handler(state: ApiState):
                     images = getattr(runner, "vision", None) is not None
                     resp_ctx = None
                     anthropic_opts = None
+                    steer_name = parse_steer(body, cfg)
                     if path == "/v1/messages":
                         params, anthropic_opts = anthropic.parse_messages_request(body, cfg, images=images)
                     elif path == "/v1/responses":
                         params, resp_ctx = responses.parse_request(body, cfg, state.response_store, images=images)
                     else:
                         params = parse_chat_request(body, cfg, images=images)
-                    params.steer = parse_steer(body, cfg)
+                    params.steer = steer_name
                 except RequestError as ex:
                     code = getattr(ex, "status_code", 400)
                     kind = "not_found_error" if code == 404 else "invalid_request_error"
@@ -1287,8 +1289,8 @@ def make_handler(state: ApiState):
                     self._rl_note("client_gone")
                     return False
                 try:
-                    state.select_steer(params.steer)
                     prepared = runner.prepare_checked(params)        # before any header: a request that cannot be served gets a plain 400
+                    state.select_steer(params.steer, prepared[0])
                 except RequestError as ex:
                     self._rl_note("rejected")
                     self._error(400, str(ex), err_code=getattr(ex, "code", None))

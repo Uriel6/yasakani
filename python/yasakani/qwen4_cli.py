@@ -578,6 +578,10 @@ def open_stack(args, *, warm: bool = True):
                 raise YasakaniError("this Qwen4 engine library does not support directional steering (yskn_q4_add_steer)")
     args.steer_specs = steer_specs
     args.steer_profiles = c.steer_profiles_from_env() if cmd == "serve" else {}
+    from .qwen4_tokenizer import committed_turns_enabled
+    if args.steer_profiles and committed_turns_enabled():
+        raise YasakaniError("YASAKANI_STEER_PROFILES cannot be combined with YSKN_COMMITTED_TURNS_MODE: the recorded turns do not "
+                            "know the steering that wrote them")
     for profile_specs in args.steer_profiles.values():
         c.validate_steer_specs(profile_specs)
     if args.steer_profiles and not Qwen4NativeLib(getattr(args, "dll", None)).supports_steer:

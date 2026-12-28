@@ -1558,7 +1558,11 @@ class Qwen4Engine:
     def _select_conv_cache_locked(self) -> None:
         select = getattr(getattr(self, "_conv_cache", None), "select", None)
         if callable(select):
-            select("\n".join(self._steer_specs))
+            select(self._steer_key(self._steer_specs))
+
+    @staticmethod
+    def _steer_key(specs: Sequence[str]) -> str:
+        return "\n".join(specs)
 
     def _clear_steer_locked(self) -> None:
         self._check(int(self._f["yskn_q4_clear_steer"](self._handle)), "yskn_q4_clear_steer")
@@ -1566,6 +1570,8 @@ class Qwen4Engine:
         self._steer_changed_locked(())
 
     def _add_steer_locked(self, spec: str) -> None:
+        if not spec:
+            raise ValueError("add_steer requires a non-empty steering spec")
         self._check(int(self._f["yskn_q4_add_steer"](self._handle, str(spec).encode("utf-8"))), "yskn_q4_add_steer")
         self._steer_changed_locked(self._steer_specs + (str(spec),))
 
@@ -1611,8 +1617,9 @@ class Qwen4Engine:
                 self._invalidate_conv_cache_locked()
             return self._cached_steer_count
 
-    def select_steer(self, specs: Sequence[str]) -> bool:
+    def select_steer(self, specs: Sequence[str], prompt_ids: Sequence[int] = ()) -> bool:
         """Run the next request with exactly ``specs`` (none: unsteered).  Returns whether the steering changed.
+        ``prompt_ids``: its prompt, so that saving the conversation held now never drops the one it continues.
 
         Unlike :meth:`set_steer`, conversations survive: the one held now goes to the conversation cache, and every saved
         one can continue once its own steering is selected again.  When a spec does not load it raises, unsteered."""
@@ -1626,7 +1633,8 @@ class Qwen4Engine:
             if cache is not None:
                 held = self._cache_save_tokens()
                 if held:
-                    cache.save(self, held, None if self._had_cancel else self._last_pred)
+                    cache.save(self, held, None if self._had_cancel else self._last_pred,
+                               protect=cache.find([int(x) for x in prompt_ids], self._steer_key(want)))
             self._replace_steer_locked(want)
             return True
 
