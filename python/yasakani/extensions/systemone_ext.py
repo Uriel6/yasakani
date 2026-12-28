@@ -70,6 +70,7 @@ class SystemOneExtension:
                 return True
             try:
                 with state.gen_lock:
+                    state.select_steer()
                     if path == "/v1/systemone":
                         score = systemone.run_clef if cfg.decisions_only else systemone.run_systemone
                         result = score(runner, body, model_id=cfg.model_id)

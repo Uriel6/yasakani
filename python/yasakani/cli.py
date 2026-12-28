@@ -27,7 +27,7 @@ from . import widecheck
 from ._native import NativeLib, YasakaniError, find_library, library_loaded, pci_bus_order
 from .env_config import get_env
 from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, is_qwen4_folder, lib_has_hf_inkling2, lib_has_loop, load_qwen4_suppress_tokens, suppress_fingerprint  # noqa: F401
-from .steer import parse_steer_spec, steer_specs_from_args, validate_steer_specs  # noqa: F401
+from .steer import parse_steer_spec, steer_profiles_from_env, steer_specs_from_args, validate_steer_specs  # noqa: F401
 from .selfcheck import FORMAT as SELFCHECK_FORMAT
 from .selfcheck import cases as _selfcheck_cases, ids_sha as _ids_sha, run as _selfcheck_run    # noqa: F401  (names of 0.1.3: bench scripts use them)
 
