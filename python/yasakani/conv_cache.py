@@ -121,13 +121,15 @@ class ConvCache:
             s.buf.free()
 
     # ---- lookup --------------------------------------------------------------------------------------------------------
-    def find(self, ids: Sequence[int]) -> Optional[SavedConversation]:
-        """The saved conversation whose tokens are the longest prefix of ``ids`` (or None)."""
+    def find(self, ids: Sequence[int], key: Optional[str] = None) -> Optional[SavedConversation]:
+        """The saved conversation whose tokens are the longest prefix of ``ids`` (or None), among those of the settings ``key``
+        (None: the ones in use now)."""
+        want = self._key if key is None else key
         best: Optional[SavedConversation] = None
         n_ids = len(ids)
         for s in self._saved:
             k = len(s.tokens)
-            if s.key == self._key and k <= n_ids and (best is None or k > len(best.tokens)) and tuple(ids[:k]) == s.tokens:
+            if s.key == want and k <= n_ids and (best is None or k > len(best.tokens)) and tuple(ids[:k]) == s.tokens:
                 best = s
         return best
 

@@ -50,6 +50,11 @@ ENV_CATALOG: Dict[str, EnvSpec] = {
         legacy=("YASAKANI_STEER",),
         description="Directional steering specs separated by ';'",
     ),
+    "YSKN_STEER_PROFILES": EnvSpec(
+        canonical="YSKN_STEER_PROFILES",
+        legacy=("YASAKANI_STEER_PROFILES",),
+        description="Steering a request may choose by name: NAME=SPEC entries separated by ';'",
+    ),
     "YSKN_THINKING_BUDGET": EnvSpec(
         canonical="YSKN_THINKING_BUDGET",
         legacy=("YASAKANI_THINKING_BUDGET",),

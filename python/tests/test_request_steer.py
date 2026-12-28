@@ -108,6 +108,23 @@ class SelectSteerTests(unittest.TestCase):
         self.assertEqual(self.cache.saved_tokens(), [])
         self.assertTrue(self.eng.select_steer(LIBRE))
 
+    def test_a_full_cache_keeps_the_conversation_that_comes_back(self):
+        c = [31, 32, 33, 34, 35, 36, 37, 38]
+        self.eng.select_steer(LIBRE)
+        self.eng.read_prompt(A)
+        self.eng.select_steer((), B)                             # saves A
+        self.eng.read_prompt(B)
+        self.eng.read_prompt(c)                                  # saves B
+        self.cache.limit = self.cache.used_bytes()               # full: saving c drops one of the two
+        self.eng.select_steer(LIBRE, A + [99])
+        self.assertEqual(self.eng.read_prompt(A + [99])[1], len(A))
+        self.assertLessEqual(self.cache.used_bytes(), self.cache.limit)
+
+    def test_set_steer_still_refuses_an_empty_spec(self):
+        with self.assertRaisesRegex(ValueError, "non-empty steering spec"):
+            self.eng.set_steer(["/steer/a.f32", ""])
+        self.assertEqual(self.eng.steer_count(), 0)
+
     def test_without_a_cache(self):
         with _engine(StateMockDll(support_steer=True)) as eng:
             eng.read_prompt(A)
@@ -124,7 +141,7 @@ class ServerSteerTests(unittest.TestCase):
         self.engine = support.open_engine(Path(tmp.name), self.stub, max_ctx=20000)
         self.addCleanup(self.engine.close)
         self.selected = []
-        self.engine.select_steer = lambda specs: self.selected.append(tuple(specs))
+        self.engine.select_steer = lambda specs, prompt=(): self.selected.append(tuple(specs))
         self.cfg = ServerConfig(port=0)
         self.cfg.steer_profiles = {"libre": LIBRE}
         state = ApiState(self.cfg)
@@ -179,6 +196,16 @@ class ServerSteerTests(unittest.TestCase):
                 self.assertEqual(code, 400)
                 self.assertIn("steer", body["error"]["message"])
         self.assertEqual(self.selected, [])
+
+    def test_a_bad_name_wins_over_a_missing_previous_response(self):
+        code, body = self.chat("/v1/responses", steer="nope", previous_response_id="resp_missing")
+        self.assertEqual((code, "steer" in body["error"]["message"]), (400, True))
+
+    def test_the_engine_learns_the_prompt_that_comes_next(self):
+        self.engine.select_steer = mock.Mock()
+        self.assertEqual(self.chat(steer="libre")[0], 200)
+        (specs, prompt), _ = self.engine.select_steer.call_args
+        self.assertEqual((specs, bool(len(prompt))), (LIBRE, True))
 
     def test_a_stack_that_does_not_load_answers_500(self):
         self.engine.select_steer = mock.Mock(side_effect=YasakaniError("boom"))
@@ -245,6 +272,13 @@ class ServeCommandTests(unittest.TestCase):
             file.write_bytes(np.zeros((2, 16), np.float32).tobytes())
             self.assertEqual(self.serve(f"{file}:scale=1,attn=1,ffn=1", probe), 0)
         self.assertEqual((seen["steer_profiles"], seen["loaded"], "steer" in seen), (["libre"], 0, False))
+
+    def test_committed_turns_cannot_be_combined(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"YSKN_COMMITTED_TURNS_MODE": "dag"}):
+            file = Path(folder, "refusal.f32")
+            file.write_bytes(np.zeros((2, 16), np.float32).tobytes())
+            with self.assertRaisesRegex(YasakaniError, "YSKN_COMMITTED_TURNS_MODE"):
+                self.serve(str(file), lambda *_: self.fail("it started"))
 
     def test_a_missing_file_stops_the_start(self):
         with self.assertRaises(YasakaniError):
