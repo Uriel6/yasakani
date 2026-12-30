@@ -236,6 +236,7 @@ struct PrefillProf {
     P_QSA_O_HC,
     P_MOE_ROUTER,
     P_MOE_ROUTED,
+    P_MOE_STAGE,
     P_MOE_SHARED,
     P_MLP_HC,
     P_LOGITS,
@@ -246,12 +247,13 @@ struct PrefillProf {
       "embed+ple", "hc_pre (x80)", "gdn.qkvz+ab (x30)", "gdn.chunk64 (x30)",
       "gdn.norm_gate (x30)", "gdn.out+hc (x30)", "qsa.qkv_idx (x10)", "qsa.prep (x10)",
       "qsa.idx_sel (x10)", "qsa.attn (x10)", "qsa.o+hc (x10)", "moe.router (x40)",
-      "moe.routed (x40)", "moe.shared (x40)", "mlp.hc_comb (x40)", "final_hc+lm_head",
+      "moe.routed (x40)", "pf.stage_copy", "moe.shared (x40)", "mlp.hc_comb (x40)", "final_hc+lm_head",
       "dflash.commit_kv"
   };
   struct Span { cudaEvent_t a, b; int cat; };
   std::vector<Span> spans;
   bool active = false;
+  uint64_t stage_bytes = 0;  // bytes copied into the staging buffer (YSKN_Q4_PF_STAGE_HOST), printed per prefill
   static bool enabled() {
     static int v = -1;
     if (v < 0) {
@@ -263,6 +265,7 @@ struct PrefillProf {
   void begin() {
     active = enabled();
     spans.clear();
+    stage_bytes = 0;
   }
   void mark_a(int cat, cudaStream_t s) {
     if (!active) return;
@@ -310,6 +313,10 @@ struct PrefillProf {
         std::fprintf(stderr, "  %-20s : %7.2f ms (%5.1f%%)  [calls=%d]\n",
                      kNames[c], sum[c], 100.0 * sum[c] / std::max(tot, 1e-9), cnt[c]);
       }
+    }
+    if (cnt[P_MOE_STAGE] > 0) {
+      std::fprintf(stderr, "  staging copies: %.1f MiB copied (%d copies)\n",
+                   double(stage_bytes) / 1048576.0, cnt[P_MOE_STAGE]);
     }
     std::fflush(stderr);
   }
@@ -1180,6 +1187,31 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     std::printf("[EngineQwen4] expert cache: %d slots (%.1f MiB VRAM) for the last %d host layers (%d..%d), %s%s\n",
                 c.S, double(pool_bytes) / 1048576.0, c.M, c.L0, L_ - 1,
                 xc_prefill ? "decode fills, prompt reads use the slots" : "decode only", c.check ? ", invariant check ON" : "");
+    std::fflush(stdout);
+  }
+  // Stage A (YSKN_Q4_PF_STAGE_HOST=1): one VRAM staging buffer for the host-resident LNORD codes of
+  // 512-token prefill chunks. Its own allocation in this stage, sized for the largest host layer.
+  if (yskn_q4::pf_stage_host_enabled() && host_expert_layers_ > 0) {
+    std::vector<size_t> layer_bytes(static_cast<size_t>(host_expert_layers_));
+    for (int l = L_ - host_expert_layers_; l < L_; ++l) {
+      const auto& mw = layers_[size_t(l)].moe_lnord;
+      if (!layers_[size_t(l)].moe_is_lnord || !mw.w13_lno || !mw.w2_lno)
+        throw std::runtime_error("YSKN_Q4_PF_STAGE_HOST: host layer " + std::to_string(l) + " is not LNORD");
+      layer_bytes[size_t(l - (L_ - host_expert_layers_))] =
+          yskn_q4::pf_stage_layer_bytes(mw.E, mw.H, mw.I, mw.effective_k_w13(), mw.effective_k_w2());
+    }
+    const size_t stage_bytes = yskn_q4::pf_stage_buffer_bytes(layer_bytes.data(), host_expert_layers_);
+    VramTag vt_pf("pf staging buffer");
+    try {
+      pf_stage_buf_ = static_cast<uint4*>(alloc_gpu(stage_bytes));
+    } catch (const std::runtime_error& ex) {
+      // Keeps the original text (a load out of device memory is recognised by it) and names what did not fit.
+      throw std::runtime_error(std::string(ex.what()) + " (prefill staging buffer: " + std::to_string(stage_bytes) +
+                               " B (" + std::to_string(stage_bytes >> 20) + " MiB) for the largest host LNORD layer; " +
+                               "unset YSKN_Q4_PF_STAGE_HOST or free VRAM)");
+    }
+    std::printf("[EngineQwen4] prefill staging buffer: %.1f MiB VRAM, sized for the largest host LNORD layer (YSKN_Q4_PF_STAGE_HOST=1)\n",
+                double(stage_bytes) / 1048576.0);
     std::fflush(stdout);
   }
   vram_trace_phase("activations", vram_bytes());
@@ -3006,6 +3038,34 @@ void EngineQwen4::run_decoder_layer(
        attn_skip_q8_for(layers_[lid + 1]) && !attn_need_xh_for(layers_[lid + 1]));
   bool sh_gate_deferred = false;
 #endif
+  // Stage A (YSKN_Q4_PF_STAGE_HOST=1): for prefill chunks of exactly 512 tokens, copy this layer's
+  // host-resident LNORD codes into the VRAM staging buffer on st_ and let the routed MoE read the buffer.
+  // Decode, verify blocks, shorter chunks, the loop adapter and HIP keep today's path; layers_ never changes.
+  Q4MoeLnordWeights mw_routed = lw.moe_lnord;
+  const bool stage_routed = yskn_q4::pf_stage_chunk(yskn_q4::pf_stage_host_enabled(), prefill_qsa, T,
+                                                    lw.moe_lnord.experts_in_host, loop_.on) &&
+                           pf_stage_buf_ != nullptr;
+  if (stage_routed) {
+    const size_t w13_bytes = yskn_q4::pf_stage_w2_offset(lw.moe_lnord.E, lw.moe_lnord.H, lw.moe_lnord.I,
+                                                         lw.moe_lnord.effective_k_w13());
+    const size_t w2_bytes = static_cast<size_t>(lw.moe_lnord.E) *
+                            yskn_q4::pf_lnord_matrix_bytes(lw.moe_lnord.H, lw.moe_lnord.I, lw.moe_lnord.effective_k_w2());
+    if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_STAGE, st_);
+    ck(cudaMemcpyAsync(pf_stage_buf_, lw.moe_lnord.w13_lno, w13_bytes, cudaMemcpyDeviceToDevice, st_), "pf stage w13");
+    ck(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(pf_stage_buf_) + w13_bytes, lw.moe_lnord.w2_lno, w2_bytes,
+                       cudaMemcpyDeviceToDevice, st_), "pf stage w2");
+    if (pf_prof) {
+      g_pf_prof.mark_b(st_);
+      g_pf_prof.stage_bytes += w13_bytes + w2_bytes;
+    }
+    // The T > 1 kernels prefer the eptr_mt tables over the base; null them so the kernels read the staging buffer.
+    mw_routed.w13_lno = pf_stage_buf_;
+    mw_routed.w2_lno = reinterpret_cast<const uint4*>(reinterpret_cast<uint8_t*>(pf_stage_buf_) + w13_bytes);
+    mw_routed.w13_eptr_mt = nullptr;
+    mw_routed.w2_eptr_mt = nullptr;
+    // The codes now live in VRAM: use the slicing of VRAM layers, not the host-RAM one.
+    mw_routed.experts_in_host = false;
+  }
   if (lw.moe_is_lnord) {
     const bool fuse_lnord_sh9 =
         allow_lnord_hc &&
@@ -3039,7 +3099,7 @@ void EngineQwen4::run_decoder_layer(
       mlp_hc.Hn_qx_next  = next_Hn ? hn_qx_dst : nullptr;
       mlp_hc.Hn_xsc_next = next_Hn ? hn_xsc_dst : nullptr;
       mlp_hc.eps         = eps_;
-      launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, &sh, &mlp_hc, nullptr,
+      launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, &sh, &mlp_hc, nullptr,
                                  T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
       mlp_hc_done = true;
     } else {
@@ -3097,12 +3157,12 @@ void EngineQwen4::run_decoder_layer(
           mlp_hc.sh_gu_contiguous = lw.sh_gu_contiguous;
         }
 #endif
-        launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, &mlp_hc, nullptr,
+        launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, nullptr, &mlp_hc, nullptr,
                                    T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
         mlp_hc_done = true;
       } else if (fuse_lnord_sh) {
         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_ROUTED, st_);
-        launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, nullptr, d_y_,
+        launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, nullptr, nullptr, d_y_,
                                    T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
         if (pf_prof) g_pf_prof.mark_b(st_);
         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_SHARED, st_);
@@ -3153,7 +3213,7 @@ void EngineQwen4::run_decoder_layer(
           ck(cudaEventRecord(ev_ple_done_, st_ple_), "rec pf_sh_done");
 
           if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_ROUTED, st_);
-          launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, nullptr, d_y_,
+          launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, nullptr, nullptr, d_y_,
                                      T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
           if (pf_prof) g_pf_prof.mark_b(st_);
           ck(cudaStreamWaitEvent(st_, ev_ple_done_, 0), "wait pf_sh_done");
@@ -3168,7 +3228,7 @@ void EngineQwen4::run_decoder_layer(
 #endif
         {
           if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_ROUTED, st_);
-          launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, nullptr, d_y_,
+          launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, nullptr, nullptr, d_y_,
                                      T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
           if (pf_prof) g_pf_prof.mark_b(st_);
           if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_SHARED, st_);

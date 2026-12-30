@@ -1888,6 +1888,9 @@ class EngineQwen4 {
   int host_expert_layers_ = 0;
   Q4XCache xcache_{};  // experimental VRAM expert cache (YSKN_Q4_EXPERT_CACHE_SLOTS), zero = off
   size_t host_expert_bytes_ = 0;
+  // YSKN_Q4_PF_STAGE_HOST=1 (Stage A): one VRAM staging buffer, its own allocation, sized for the largest host
+  // LNORD layer; refilled per 512-token prefill chunk so the routed MoE reads VRAM instead of pinned host RAM.
+  uint4* pf_stage_buf_ = nullptr;
   // Owns the pinned blocks: a member's destructor also runs when the constructor throws half-way through the load.
   struct HostPinnedBlocks {
     std::vector<void*> p;
