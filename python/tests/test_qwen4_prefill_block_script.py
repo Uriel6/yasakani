@@ -165,6 +165,15 @@ class PrefillBlockCases(unittest.TestCase):
         self.assertEqual([(r["case"], len(r["logits_sha256"]), len(r["greedy_tokens"])) for r in rows],
                          [([1000, 1100], 2, 8), ([1100], 1, 8)])
 
+    def test_fault_run_reads_the_same_tokens_as_the_off_run(self):
+        tokens = list(range(2081))  # the length of tokens.json: the cases wrap around it
+        off, fault = self.engine(), self.fault_engine([-1] * 4)
+        pb.run_case(off, [1000, 1100], tokens)
+        pb.run_case(off, [1100], tokens)
+        pb.run_faults(fault, tokens)
+        self.assertEqual([c.args[0] for c in fault.prefill.call_args_list], [c.args[0] for c in off.prefill.call_args_list])
+        self.assertEqual([c.args[2] for c in fault._f["yskn_q4_prefill"].call_args_list], [1100] * 4)
+
     def test_faults_not_refused_fail(self):
         for codes, position, message in (([0], -1, "not reported"), ([-1, 0], -1, "accepted"), ([-1], 1024, "position")):
             with self.assertRaisesRegex(ValueError, message):

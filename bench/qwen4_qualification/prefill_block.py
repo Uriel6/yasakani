@@ -132,7 +132,7 @@ def run_faults(engine, tokens):
     engine.reset()
     if engine.position() != 0:
         raise ValueError("reset did not recover the engine")
-    first, second = tokens[:1000], tokens[1000:2100]
+    first, second = ([tokens[i % len(tokens)] for i in part] for part in (range(1000), range(1000, 2100)))
     tok = engine.prefill(first)
     shas = [logits_sha(engine)]
     buf = engine.host_buffer(engine.state_bytes())
