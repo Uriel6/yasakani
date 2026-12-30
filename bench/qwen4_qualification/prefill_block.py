@@ -10,6 +10,7 @@ GPU required: run it only when the GPU is free.  YSKN_Q4_HOST_EXPERT_LAYERS (req
 YSKN_Q4_EXPERT_CACHE_SLOTS (optional) are inherited from the caller.
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -23,15 +24,17 @@ from pathlib import Path
 N_GREEDY = 8
 SUB = 512
 IMAGE_TOKEN = 248056  # kVisImageTokenId (src/qwen4/q4_vision.hpp)
-IMAGE_GRID = (1, 6, 2)  # 3 image tokens, and a rope delta of 0
+# Image steps and their grids: 3 tokens with a rope delta of 0, and 4 tokens with a rope delta of -2.
+IMAGES = {"image": (1, 6, 2), "image_offset": (1, 4, 4)}
 IMAGE_SEED = 20261230
 # A step that is a number reads that many new text tokens with one prefill.  "truncate:P" rewinds to P tokens,
-# "save_restore" saves the state, resets and restores it, "image" reads a short prompt with image embeddings.
+# "save_restore" saves the state, resets and restores it, an IMAGES name reads a short prompt with image embeddings.
 # [4700, 3000] and [1500, 1100] append; the latter crosses position 2051, where sparse selection starts, inside a
 # block that does not begin at a multiple of 512.  Position 1024 of a 1100-token read is a block's end and a
 # checkpoint, so the rewind replays nothing.
-CASES = [[1024], [1100], [2048], [4096], [4097], [4700], [9000], [4700, 3000], [1500, 1100],
-         [1100, "truncate:1024", 1100], [1500, "save_restore", 1100], ["image", 1100]]
+CASES = [[1024], [1100], [1000, 1100], [2048], [4096], [4097], [4700], [9000], [4700, 3000], [1500, 1100],
+         [1100, "truncate:1024", 1100], [1500, "save_restore", 1100], ["image", 1100],
+         ["image_offset", 1100]]
 
 
 def expected_blocks(n, block):
@@ -82,24 +85,83 @@ def compare(off, on, off_stderr, on_stderr, block, host_layers, cases=CASES):
     if len(off) != len(cases) or len(on) != len(cases):
         problems.append("missing cases")
     for case, a, b in zip(cases, off, on):
+        reads = sum(isinstance(step, int) or step in IMAGES for step in case)
+        for name, row in (("off", a), ("block", b)):
+            if (row["case"], len(row["logits_sha256"]), len(row["greedy_tokens"])) != (case, reads, N_GREEDY):
+                problems.append(f"case {case}: the {name} run has a wrong label or missing results")
         for key in ("logits_sha256", "greedy_tokens"):
             if a[key] != b[key]:
                 problems.append(f"case {case}: {key} differs")
     return problems
 
 
-def image_embeddings():
-    """Seeded synthetic embeddings of the 3 image tokens, as BF16 bit patterns [3, 2048]."""
+def image_embeddings(count):
+    """Seeded synthetic embeddings of the image tokens, as BF16 bit patterns [count, 2048]."""
     import numpy as np
 
-    values = 0.02 * np.random.default_rng(IMAGE_SEED).standard_normal((3, 2048))
+    values = 0.02 * np.random.default_rng(IMAGE_SEED).standard_normal((count, 2048))
     return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+
+def logits_sha(engine):
+    import numpy as np
+
+    logits = np.asarray(engine.get_logits(), dtype=np.float32).copy()
+    if not logits.size or not np.isfinite(logits).all():
+        raise ValueError("missing or nonfinite logits")
+    return hashlib.sha256(logits.tobytes()).hexdigest()
+
+
+def run_faults(engine, tokens):
+    """Two blocks fail half done (YSKN_Q4_PF_BLOCK_FAULT=2). The library must refuse the state each time, then
+    recover through reset and through a restore. It calls the C functions, because the Python layer resets by itself.
+    Returns the rows of cases [1000, 1100] and [1100], to compare with the off run."""
+    def call(name, *args):
+        return int(engine._f[name](engine._handle, *args))
+
+    def fail(ids):
+        array, out = (ctypes.c_int32 * len(ids))(*ids), ctypes.c_int32(0)
+        for what in ("the injected fault was not reported", "a half-done state was accepted"):
+            if call("yskn_q4_prefill", array, len(ids), ctypes.byref(out)) == 0:
+                raise ValueError(what)
+            if call("yskn_q4_position") >= 0:
+                raise ValueError("a half-done block still reports a position")
+
+    engine.reset()
+    fail(tokens[:1100])
+    engine.reset()
+    if engine.position() != 0:
+        raise ValueError("reset did not recover the engine")
+    first, second = tokens[:1000], tokens[1000:2100]
+    tok = engine.prefill(first)
+    shas = [logits_sha(engine)]
+    buf = engine.host_buffer(engine.state_bytes())
+    try:
+        size = engine.save_state(buf)
+        fail(second)
+        engine.restore_state(buf, size, list(first), tok)
+    finally:
+        buf.free()
+    if engine.position() != 1000 or logits_sha(engine) != shas[0]:
+        raise ValueError("restore did not recover the engine")
+    greedy = [int(engine.prefill(second))]
+    shas.append(logits_sha(engine))
+    for _ in range(N_GREEDY - 1):
+        greedy.append(int(engine.step(greedy[-1], use_graph=False)))
+    return [{"case": [1000, 1100], "logits_sha256": shas, "greedy_tokens": greedy}, run_case(engine, [1100], tokens)]
+
+
+def compare_faults(off, rows):
+    """After a failure and its recovery, the output must be that of the off run."""
+    wanted = {str(row["case"]): row for row in off}
+    if [row["case"] for row in rows] != [[1000, 1100], [1100]]:
+        return ["fault run: missing cases"]
+    return [f"fault run, case {row['case']}: {key} differs" for row in rows
+            for key in ("logits_sha256", "greedy_tokens") if row[key] != wanted[str(row["case"])][key]]
 
 
 def run_case(engine, case, tokens):
     """Run the steps of one case on a reset engine; the output to compare between the two runs."""
-    import numpy as np
-
     engine.reset()
     history, shas, times, tok, source = [], [], [], None, 0
 
@@ -117,6 +179,8 @@ def run_case(engine, case, tokens):
                 engine.restore_state(buf, size, list(history), tok)
             finally:
                 buf.free()
+            if engine.position() != len(history) or logits_sha(engine) != shas[-1]:
+                raise ValueError(f"restore did not bring the state back in case {case}")
             continue
         if isinstance(step, str) and step.startswith("truncate:"):
             pos = int(step.partition(":")[2])
@@ -125,19 +189,18 @@ def run_case(engine, case, tokens):
             del history[pos:]
             continue
         start = time.perf_counter_ns()
-        if step == "image":
+        if step in IMAGES:
+            grid = IMAGES[step]
+            count = grid[0] * grid[1] * grid[2] // 4
             text = take(32)
-            part = text[:16] + [IMAGE_TOKEN] * 3 + text[16:]
-            tok = engine.prefill_multimodal(part, image_embeddings(), [IMAGE_GRID])
+            part = text[:16] + [IMAGE_TOKEN] * count + text[16:]
+            tok = engine.prefill_multimodal(part, image_embeddings(count), [grid])
         else:
             part = take(step)
             tok = engine.prefill(part)
         times.append(round((time.perf_counter_ns() - start) / 1e6, 3))
         history += part
-        logits = np.asarray(engine.get_logits(), dtype=np.float32).copy()
-        if not np.isfinite(logits).all():
-            raise ValueError(f"nonfinite logits in case {case}")
-        shas.append(hashlib.sha256(logits.tobytes()).hexdigest())
+        shas.append(logits_sha(engine))
     greedy = [int(tok)]
     for _ in range(N_GREEDY - 1):
         greedy.append(int(engine.step(greedy[-1], use_graph=False)))
@@ -149,7 +212,7 @@ def child(args, tokens):
 
     with Qwen4Engine(args.weights, args.ple, dll=str(args.library.resolve()), ple_mode="mmap",
                      max_ctx=args.max_ctx, use_graph=False) as engine:
-        rows = [run_case(engine, case, tokens) for case in CASES]
+        rows = run_faults(engine, tokens) if args.fault else [run_case(engine, case, tokens) for case in CASES]
     Path(args.result).write_text(json.dumps(rows), encoding="utf-8")
     return 0
 
@@ -157,6 +220,7 @@ def child(args, tokens):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--fault", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--result", help=argparse.SUPPRESS)
     parser.add_argument("--block", type=int, choices=(1024, 2048, 4096), default=4096)
     parser.add_argument("--max-ctx", type=int, default=16384)
@@ -174,14 +238,18 @@ def main(argv=None):
         return 1
     rows, logs = {}, {}
     with tempfile.TemporaryDirectory(prefix="q4pf_block_") as tmp:
-        for name in ("off", "block"):
+        for name in ("off", "block", "fault"):
             env = dict(os.environ, YSKN_Q4_PROF_PREFILL="1")
             env.pop("YSKN_Q4_PF_STAGE_HOST", None)
             env.pop("YSKN_Q4_PF_BLOCK", None)
-            if name == "block":
+            env.pop("YSKN_Q4_PF_BLOCK_FAULT", None)
+            if name == "fault":
+                env["YSKN_Q4_PF_BLOCK_FAULT"] = "2"
+            if name != "off":
                 env["YSKN_Q4_PF_BLOCK"] = str(args.block)
             result = Path(tmp) / f"{name}.json"
-            proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--child", "--result", str(result),
+            proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--child", *(["--fault"] if name == "fault" else []),
+                                   "--result", str(result),
                                    "--max-ctx", str(args.max_ctx), str(args.library), args.weights, args.ple],
                                   env=env, capture_output=True, text=True)
             print(proc.stdout + proc.stderr, file=sys.stderr, flush=True)
@@ -190,6 +258,7 @@ def main(argv=None):
                 return 1
             rows[name], logs[name] = json.loads(result.read_text(encoding="utf-8")), proc.stderr
     problems = compare(rows["off"], rows["block"], logs["off"], logs["block"], args.block, host_layers)
+    problems += compare_faults(rows["off"], rows["fault"])
     print(json.dumps({"ok": not problems, "problems": problems, "block": args.block, "runs": rows}, indent=1))
     return 1 if problems else 0
 

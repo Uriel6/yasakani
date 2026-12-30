@@ -74,15 +74,17 @@ static_assert(pf_block_subchunks(4097, -1024, false, false, false, false, false,
 // S10: rows of d_H_ reserved at load.  0 whenever blocks can never form, so no extra memory is reserved.
 using yskn_q4::pf_block_rows;
 //                          block, loop, drafter, aligned, host layers, all LNORD, PLE among them
-static_assert(pf_block_rows(4096, false, false, false, 10, true, false) == 4096);
-static_assert(pf_block_rows(1024, false, false, false, 1, true, false) == 1024);
-static_assert(pf_block_rows(0, false, false, false, 10, true, false) == 0);      // option off
-static_assert(pf_block_rows(4096, true, false, false, 10, true, false) == 0);    // loop adapter
-static_assert(pf_block_rows(4096, false, true, false, 10, true, false) == 0);    // drafter requested at load
-static_assert(pf_block_rows(4096, false, false, true, 10, true, false) == 0);    // aligned tail option
-static_assert(pf_block_rows(4096, false, false, false, 0, true, false) == 0);    // no host layers
-static_assert(pf_block_rows(4096, false, false, false, 10, false, false) == 0);  // non-LNORD host layers
-static_assert(pf_block_rows(4096, false, false, false, 10, true, true) == 0);    // a PLE layer among the host layers
+static_assert(pf_block_rows(4096, 192000, false, false, false, 10, true, false) == 4096);
+static_assert(pf_block_rows(1024, 192000, false, false, false, 1, true, false) == 1024);
+static_assert(pf_block_rows(4096, 1024, false, false, false, 10, true, false) == 0);    // no block fits in the context
+static_assert(pf_block_rows(4096, 1025, false, false, false, 10, true, false) == 4096);
+static_assert(pf_block_rows(0, 192000, false, false, false, 10, true, false) == 0);      // option off
+static_assert(pf_block_rows(4096, 192000, true, false, false, 10, true, false) == 0);    // loop adapter
+static_assert(pf_block_rows(4096, 192000, false, true, false, 10, true, false) == 0);    // drafter requested at load
+static_assert(pf_block_rows(4096, 192000, false, false, true, 10, true, false) == 0);    // aligned tail option
+static_assert(pf_block_rows(4096, 192000, false, false, false, 0, true, false) == 0);    // no host layers
+static_assert(pf_block_rows(4096, 192000, false, false, false, 10, false, false) == 0);  // non-LNORD host layers
+static_assert(pf_block_rows(4096, 192000, false, false, false, 10, true, true) == 0);    // a PLE layer among the host layers
 
 // S11: the half-done mark.  Set while a block changes state, cleared only by done(); leaving the block any
 // other way drains once and keeps the mark.

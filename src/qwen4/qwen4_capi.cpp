@@ -349,7 +349,9 @@ YSKN_Q4_API int32_t yskn_q4_ple_mode(const yskn_q4_engine* e) {
 
 YSKN_Q4_API int32_t yskn_q4_position(const yskn_q4_engine* e) {
   if (!e || !e->eng) return 0;
-  return e->eng->position();
+  const int32_t pos = e->eng->position();
+  if (pos < 0) return set_err(YSKN_Q4_ERR_INTERNAL, "The conversation state is unusable; call yskn_q4_reset");
+  return pos;
 }
 
 YSKN_Q4_API int32_t yskn_q4_vocab_size(const yskn_q4_engine* e) {
@@ -392,6 +394,7 @@ YSKN_Q4_API int32_t yskn_q4_kv_control(yskn_q4_engine* e, int32_t limit, int32_t
   if (limit && limit < engine.position())
     return set_err(YSKN_Q4_ERR_CTX_FULL, "Live prefix exceeds requested KV limit");
   try {
+    engine.require_whole_state();
     if ((limit || reserve_to) && cudaSetDevice(e->device) != cudaSuccess)
       return set_err(YSKN_Q4_ERR_CUDA, "Cannot select KV device");
     if (limit) engine.set_kv_limit(limit);

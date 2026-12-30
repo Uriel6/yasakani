@@ -17,7 +17,7 @@ SPEC.loader.exec_module(pb)
 
 HOSTS = 10
 CASES = [[4700], [1500, 1100]]
-ROWS = [{"case": c, "logits_sha256": ["a"] * len(c), "greedy_tokens": [1, 2]} for c in CASES]
+ROWS = [{"case": c, "logits_sha256": ["a"] * len(c), "greedy_tokens": [1] * 8} for c in CASES]
 
 
 def report(n, blocks=0, subs=0, hosts=HOSTS, copies=None):
@@ -48,7 +48,7 @@ class PrefillBlockScript(unittest.TestCase):
 
     def test_block_under_the_wrong_prefill_fails(self):
         cases = [[1024], [1100]]
-        rows = [{"case": c, "logits_sha256": ["a"], "greedy_tokens": [1]} for c in cases]
+        rows = [{"case": c, "logits_sha256": ["a"], "greedy_tokens": [1] * 8} for c in cases]
         on = report(1024, 1, 2) + report(1100)
         off = report(1024) + report(1100)
         self.assertTrue(self.check(on, off, cases, rows, 1024))
@@ -67,8 +67,22 @@ class PrefillBlockScript(unittest.TestCase):
         self.assertTrue(self.check(ON, ON))
         self.assertTrue(self.check(ON, report(4700, copies=HOSTS) + report(1500) + report(1100)))
 
+    def test_empty_or_mislabelled_results_fail(self):
+        for key, value in (("logits_sha256", []), ("greedy_tokens", []), ("case", [1])):
+            rows = copy.deepcopy(ROWS)
+            rows[1][key] = value  # the same in both runs
+            self.assertTrue(self.check(ON, rows=rows), key)
+
+    def test_output_after_a_failure_must_match(self):
+        off = [{"case": c, "logits_sha256": ["a"] * len(c), "greedy_tokens": [1] * 8} for c in ([1100], [1000, 1100])]
+        rows = [copy.deepcopy(off[1]), copy.deepcopy(off[0])]
+        self.assertEqual(pb.compare_faults(off, rows), [])
+        rows[0]["logits_sha256"][1] = "b"
+        self.assertEqual(len(pb.compare_faults(off, rows)), 1)
+        self.assertTrue(pb.compare_faults(off, []))
+
     def test_different_output_fails(self):
-        for key, value in (("logits_sha256", ["a", "b"]), ("greedy_tokens", [1, 3])):
+        for key, value in (("logits_sha256", ["a", "b"]), ("greedy_tokens", [1] * 7 + [3])):
             other = copy.deepcopy(ROWS)
             other[1][key] = value
             self.assertEqual(len(pb.compare(ROWS, other, OFF, ON, 4096, HOSTS, CASES)), 1)
@@ -124,12 +138,37 @@ class PrefillBlockCases(unittest.TestCase):
 
     def test_save_reset_restore_append(self):
         engine = self.engine()
+        engine.position.return_value = 1500
         pb.run_case(engine, [1500, "save_restore", 1100], list(range(5000)))
         names = [c[0] for c in engine.method_calls if c[0] in ("prefill", "save_state", "reset", "restore_state")]
         self.assertEqual(names, ["reset", "prefill", "save_state", "reset", "restore_state", "prefill"])
         restored = engine.restore_state.call_args.args
         self.assertEqual(restored[2], list(range(1500)))
         self.assertEqual(restored[3], 5)
+
+    def test_noop_restore_fails_before_append(self):
+        engine = self.engine()
+        engine.position.return_value = 0
+        with self.assertRaisesRegex(ValueError, "restore"):
+            pb.run_case(engine, [1500, "save_restore", 1100], list(range(5000)))
+        engine.prefill.assert_called_once()
+
+    def fault_engine(self, codes, position=-1):
+        engine = self.engine()
+        engine._handle = None
+        engine._f = {"yskn_q4_prefill": mock.Mock(side_effect=codes), "yskn_q4_position": mock.Mock(return_value=position)}
+        engine.position.side_effect = [0, 1000]
+        return engine
+
+    def test_faults_refused_and_recovered(self):
+        rows = pb.run_faults(self.fault_engine([-1] * 4), list(range(5000)))
+        self.assertEqual([(r["case"], len(r["logits_sha256"]), len(r["greedy_tokens"])) for r in rows],
+                         [([1000, 1100], 2, 8), ([1100], 1, 8)])
+
+    def test_faults_not_refused_fail(self):
+        for codes, position, message in (([0], -1, "not reported"), ([-1, 0], -1, "accepted"), ([-1], 1024, "position")):
+            with self.assertRaisesRegex(ValueError, message):
+                pb.run_faults(self.fault_engine(codes, position), list(range(5000)))
 
     def test_image_then_text(self):
         engine = self.engine()
@@ -145,6 +184,10 @@ class PrefillBlockCases(unittest.TestCase):
         self.assertTrue((again.prefill_multimodal.call_args.args[1] == embeds).all())
         self.assertEqual(len(engine.prefill.call_args.args[0]), 1100)
         self.assertEqual(len(row["logits_sha256"]), 2)
+        offset = self.engine()
+        pb.run_case(offset, ["image_offset", 1100], list(range(5000)))
+        ids, embeds, grids = offset.prefill_multimodal.call_args.args
+        self.assertEqual((ids.count(248056), embeds.shape, grids), (4, (4, 2048), [(1, 4, 4)]))
 
 
 if __name__ == "__main__":

@@ -116,9 +116,10 @@ constexpr int pf_block_subchunks(int n_left, int block, bool loop_on, bool draft
 // S10: decided at load.  The rows of d_H_ to reserve for blocks, or 0 when blocks can never form in this
 // configuration; only a non-zero answer reserves extra memory.  The same fallbacks as the planner, which still
 // applies them at run time (a drafter loaded later).  The option itself is 0 on HIP.
-constexpr int pf_block_rows(int block, bool loop_on, bool drafter_requested, bool align_tail, int host_layers,
+constexpr int pf_block_rows(int block, int max_ctx, bool loop_on, bool drafter_requested, bool align_tail, int host_layers,
                             bool host_layers_lnord, bool host_layers_have_ple) {
-  return pf_block_subchunks(block + 1, block, loop_on, drafter_requested, false, false, align_tail, host_layers,
+  const int longest = max_ctx < block + 1 ? max_ctx : block + 1;  // no prefill can be longer than the context
+  return pf_block_subchunks(longest, block, loop_on, drafter_requested, false, false, align_tail, host_layers,
                             host_layers_lnord, host_layers_have_ple, false) > 0
              ? block
              : 0;
@@ -142,6 +143,18 @@ class PfBlockMark {
   bool& half_done_;
   Drain drain_;
 };
+
+// Test hook: YSKN_Q4_PF_BLOCK_FAULT=N makes the first N blocks of the process fail after some layers have run.
+inline void pf_block_fault_point() {
+  static int left = [] {
+    const char* v = std::getenv("YSKN_Q4_PF_BLOCK_FAULT");
+    return v ? std::atoi(v) : 0;
+  }();
+  if (left > 0) {
+    --left;
+    throw std::runtime_error("EngineQwen4: injected prefill block failure (YSKN_Q4_PF_BLOCK_FAULT)");
+  }
+}
 
 inline void pf_require_whole_state(bool half_done) {
   if (half_done)

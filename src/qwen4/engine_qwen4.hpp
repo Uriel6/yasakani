@@ -1700,7 +1700,8 @@ class EngineQwen4 {
   size_t kv_mapped_bytes() const;
   void set_kv_limit(int limit);
   void reserve_kv(int end);
-  int position() const { return pos_; }
+  // -1 while a half-done prefill block has left the state unusable: there is no position to report.
+  int position() const { return pf_half_block_ ? -1 : pos_; }
   bool kv_is_rotg4() const { return use_rotg4_; }
   bool has_dflash2() const { return dflash_ != nullptr; }
   bool is_lnord() const { return has_lnord_; }

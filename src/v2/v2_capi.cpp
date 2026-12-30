@@ -1351,7 +1351,9 @@ YSKN_V2_API int32_t yskn_v2_position(const yskn_v2_engine* e) {
     return set_v2_err(YSKN_V2_ERR_INVALID_ARG, "yskn_v2_position: null engine handle");
   }
   clear_v2_err();
-  return e->eng->position();
+  const int32_t pos = e->eng->position();
+  if (pos < 0) return set_v2_err(YSKN_V2_ERR_BACKEND, "yskn_v2_position: the conversation state is unusable; reset it");
+  return pos;
 }
 
 YSKN_V2_API int32_t yskn_v2_cancel(yskn_v2_engine* e) {

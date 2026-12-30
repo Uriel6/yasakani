@@ -1232,7 +1232,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     const auto& mw = layers_[size_t(l)].moe_lnord;
     if (!layers_[size_t(l)].moe_is_lnord || !mw.w13_lno || !mw.w2_lno) host_layers_lnord = false;
   }
-  pf_block_rows_ = yskn_q4::pf_block_rows(yskn_q4::pf_block_size(), loop_.on, !dflash2_path.empty(),
+  pf_block_rows_ = yskn_q4::pf_block_rows(yskn_q4::pf_block_size(), max_ctx_, loop_.on, !dflash2_path.empty(),
                                           yskn_q4::align_prefill_tail(), host_expert_layers_, host_layers_lnord,
                                           ple_layer_idx_ >= L_ - host_expert_layers_);
   // Stage A (YSKN_Q4_PF_STAGE_HOST=1) and stage B: one VRAM staging buffer for the host-resident LNORD codes,
@@ -4013,6 +4013,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
                           /*allow_sh_overlap=*/true);
       }
       ck(cudaGetLastError(), "prefill block host layer");
+      yskn_q4::pf_block_fault_point();
     }
     ck(cudaStreamSynchronize(st_), "prefill block sync");
     half_done.done();
