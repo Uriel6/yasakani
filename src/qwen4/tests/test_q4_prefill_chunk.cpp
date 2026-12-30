@@ -2,6 +2,7 @@
 #include "q4_prefill_chunk.hpp"
 
 #include <initializer_list>
+#include <stdexcept>
 
 using yskn_q4::prefill_chunk_rows;
 static_assert(prefill_chunk_rows(513, 512, true) == 448);
@@ -40,36 +41,81 @@ static_assert(yskn_q4::pf_stage_w2_offset(256, 2048, 512, 8) == 256 * pf_lnord_m
 // path runs unchanged (S9).
 using yskn_q4::pf_block_subchunks;
 
-static_assert(pf_block_subchunks(512, 1024, false, false, false, false, false, false, 10, true, false, false) == 0);   // 1 chunk left: k < 2
-static_assert(pf_block_subchunks(1024, 1024, false, false, false, false, false, false, 10, true, false, false) == 0);  // the last chunk is never in a block: (1024-1)/512 = 1
-static_assert(pf_block_subchunks(1025, 1024, false, false, false, false, false, false, 10, true, false, false) == 2);  // 2 full chunks + a 1-token tail on today's path
-static_assert(pf_block_subchunks(1100, 1024, false, false, false, false, false, false, 10, true, false, false) == 2);  // block of 1024, a 76-token tail
-static_assert(pf_block_subchunks(4096, 4096, false, false, false, false, false, false, 10, true, false, false) == 7);  // (4096-1)/512 = 7 sub-chunks, the last 512 stay out
-static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, false, 10, true, false, false) == 8);  // exactly 8 sub-chunks + a 1-token tail
-static_assert(pf_block_subchunks(4700, 4096, false, false, false, false, false, false, 10, true, false, false) == 8);  // 8 sub-chunks, a 604-token tail
-static_assert(pf_block_subchunks(1536, 1024, false, false, false, false, false, false, 10, true, false, false) == 2);  // block 1024, the 512-token tail stays out
+static_assert(pf_block_subchunks(512, 1024, false, false, false, false, false, 10, true, false, false) == 0);   // 1 chunk left: k < 2
+static_assert(pf_block_subchunks(1024, 1024, false, false, false, false, false, 10, true, false, false) == 0);  // the last chunk is never in a block: (1024-1)/512 = 1
+static_assert(pf_block_subchunks(1025, 1024, false, false, false, false, false, 10, true, false, false) == 2);  // 2 full chunks + a 1-token tail on today's path
+static_assert(pf_block_subchunks(1100, 1024, false, false, false, false, false, 10, true, false, false) == 2);  // block of 1024, a 76-token tail
+static_assert(pf_block_subchunks(4096, 4096, false, false, false, false, false, 10, true, false, false) == 7);  // (4096-1)/512 = 7 sub-chunks, the last 512 stay out
+static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, 10, true, false, false) == 8);  // exactly 8 sub-chunks + a 1-token tail
+static_assert(pf_block_subchunks(4700, 4096, false, false, false, false, false, 10, true, false, false) == 8);  // 8 sub-chunks, a 604-token tail
+static_assert(pf_block_subchunks(1536, 1024, false, false, false, false, false, 10, true, false, false) == 2);  // block 1024, the 512-token tail stays out
 
 // Each S10 fallback keeps today's path.
-static_assert(pf_block_subchunks(4097, 4096, true, false, false, false, false, false, 10, true, false, false) == 0);   // loop adapter on
-static_assert(pf_block_subchunks(4097, 4096, false, true, false, false, false, false, 10, true, false, false) == 0);   // loaded drafter
-static_assert(pf_block_subchunks(4097, 4096, false, false, true, false, false, false, 10, true, false, false) == 0);   // active taps
-static_assert(pf_block_subchunks(4097, 4096, false, false, false, true, false, false, 10, true, false, false) == 0);   // HIP
-static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, true, false, 10, true, false, false) == 0);   // images
-static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, true, 10, true, false, false) == 0);   // aligned tail option
-static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, false, 0, true, true, false) == 0);   // fewer than one host layer
-static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, false, 10, false, true, false) == 0); // non-LNORD host layers
-static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, false, 10, true, true, false) == 0);   // a PLE layer among the host layers
-static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, false, 10, true, false, true) == 0);   // layer checksums or hidden rows requested
-static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, false, 10, true, false, false) == 8);  // qualified: 8 sub-chunks
+static_assert(pf_block_subchunks(4097, 4096, true, false, false, false, false, 10, true, false, false) == 0);   // loop adapter on
+static_assert(pf_block_subchunks(4097, 4096, false, true, false, false, false, 10, true, false, false) == 0);   // loaded drafter
+static_assert(pf_block_subchunks(4097, 4096, false, false, true, false, false, 10, true, false, false) == 0);   // active taps
+static_assert(pf_block_subchunks(4097, 4096, false, false, false, true, false, 10, true, false, false) == 0);   // HIP
+static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, true, 10, true, false, false) == 0);   // aligned tail option
+static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, 0, true, true, false) == 0);   // fewer than one host layer
+static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, 10, false, true, false) == 0); // non-LNORD host layers
+static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, 10, true, true, false) == 0);   // a PLE layer among the host layers
+static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, 10, true, false, true) == 0);   // layer checksums or hidden rows requested
+static_assert(pf_block_subchunks(4097, 4096, false, false, false, false, false, 10, true, false, false) == 8);  // qualified: 8 sub-chunks
 
 // Invalid block sizes are off (S9: only 1024, 2048 or 4096).
-static_assert(pf_block_subchunks(4097, 0, false, false, false, false, false, false, 10, true, false, false) == 0);
-static_assert(pf_block_subchunks(4097, 1, false, false, false, false, false, false, 10, true, false, false) == 0);
-static_assert(pf_block_subchunks(4097, 512, false, false, false, false, false, false, 10, true, false, false) == 0);
-static_assert(pf_block_subchunks(4097, 1023, false, false, false, false, false, false, 10, true, false, false) == 0);
-static_assert(pf_block_subchunks(4097, 1025, false, false, false, false, false, false, 10, true, false, false) == 0);
-static_assert(pf_block_subchunks(4097, 8192, false, false, false, false, false, false, 10, true, false, false) == 0);
-static_assert(pf_block_subchunks(4097, -1024, false, false, false, false, false, false, 10, true, false, false) == 0);
+static_assert(pf_block_subchunks(4097, 0, false, false, false, false, false, 10, true, false, false) == 0);
+static_assert(pf_block_subchunks(4097, 1, false, false, false, false, false, 10, true, false, false) == 0);
+static_assert(pf_block_subchunks(4097, 512, false, false, false, false, false, 10, true, false, false) == 0);
+static_assert(pf_block_subchunks(4097, 1023, false, false, false, false, false, 10, true, false, false) == 0);
+static_assert(pf_block_subchunks(4097, 1025, false, false, false, false, false, 10, true, false, false) == 0);
+static_assert(pf_block_subchunks(4097, 8192, false, false, false, false, false, 10, true, false, false) == 0);
+static_assert(pf_block_subchunks(4097, -1024, false, false, false, false, false, 10, true, false, false) == 0);
+
+// S10: rows of d_H_ reserved at load.  0 whenever blocks can never form, so no extra memory is reserved.
+using yskn_q4::pf_block_rows;
+//                          block, loop, drafter, aligned, host layers, all LNORD, PLE among them
+static_assert(pf_block_rows(4096, false, false, false, 10, true, false) == 4096);
+static_assert(pf_block_rows(1024, false, false, false, 1, true, false) == 1024);
+static_assert(pf_block_rows(0, false, false, false, 10, true, false) == 0);      // option off
+static_assert(pf_block_rows(4096, true, false, false, 10, true, false) == 0);    // loop adapter
+static_assert(pf_block_rows(4096, false, true, false, 10, true, false) == 0);    // drafter requested at load
+static_assert(pf_block_rows(4096, false, false, true, 10, true, false) == 0);    // aligned tail option
+static_assert(pf_block_rows(4096, false, false, false, 0, true, false) == 0);    // no host layers
+static_assert(pf_block_rows(4096, false, false, false, 10, false, false) == 0);  // non-LNORD host layers
+static_assert(pf_block_rows(4096, false, false, false, 10, true, true) == 0);    // a PLE layer among the host layers
+
+// S11: the half-done mark.  Set while a block changes state, cleared only by done(); leaving the block any
+// other way drains once and keeps the mark.
+static int check_half_done_mark() {
+  bool half = false;
+  int drains = 0;
+  auto drain = [&]() noexcept { ++drains; };
+  {
+    yskn_q4::PfBlockMark mark(half, drain);
+    if (!half) return 20;
+    mark.done();
+    if (half) return 21;
+  }
+  if (half || drains != 0) return 22;
+  try {
+    yskn_q4::PfBlockMark mark(half, drain);
+    throw std::runtime_error("launch failed");
+  } catch (const std::runtime_error& ex) {
+    if (std::strcmp(ex.what(), "launch failed") != 0) return 23;  // the original error goes on
+  }
+  if (!half || drains != 1) return 24;
+  try {
+    yskn_q4::pf_require_whole_state(half);
+    return 25;
+  } catch (const std::runtime_error& ex) {
+    if (!std::strstr(ex.what(), "reset()")) return 26;
+    // Words that yskn_q4's map_exception would turn into an unrelated status code.
+    for (const char* word : {"cancelled", "exceeds max_ctx", "Invalid", "not found", "out of memory", "CUDA", "HIP"})
+      if (std::strstr(ex.what(), word)) return 27;
+  }
+  yskn_q4::pf_require_whole_state(false);
+  return 0;
+}
 
 int main(int argc, char** argv) {
   // The "stage" entry sets YSKN_Q4_PF_STAGE_HOST=1; the other entries leave it unset.
@@ -124,10 +170,11 @@ int main(int argc, char** argv) {
   // k * 512 <= 512 * ((n_left - 1)/512) for every n_left and every valid block size.
   for (int n_left = 1; n_left <= 9000; ++n_left) {
     for (const int block : {1024, 2048, 4096}) {
-      const int k = pf_block_subchunks(n_left, block, false, false, false, false, false, false, 10, true, true, false);
+      const int k = pf_block_subchunks(n_left, block, false, false, false, false, false, 10, true, false, false);
       if (k < 0 || k > block / 512) return 13;
+      if ((k >= 2) != (n_left >= 1025)) return 15;
       if (k >= 2 && k * 512 > 512 * ((n_left - 1) / 512)) return 14;
     }
   }
-  return 0;
+  return check_half_done_mark();
 }

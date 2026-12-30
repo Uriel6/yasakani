@@ -478,11 +478,20 @@ processes (the variable is read once per process). Prototype pending the GPU run
 
 `YSKN_Q4_PF_BLOCK=1024`, `2048` or `4096` reads long prompts in blocks when some layers keep their experts in host
 RAM. The layers in VRAM run in 512-token chunks as usual; then each host layer is copied to VRAM once and
-processes all the chunks of the block. The output is meant to be bit-identical to the default order;
-`bench/qwen4_qualification/prefill_block.py` compares both. Blocks need at least 1025 new tokens, and the last chunk of
-a prompt always takes the usual path. A cancelled request stops at the end of the current block. At 4096 it needs
-112 MiB of VRAM plus one buffer the size of a host layer's experts. It is ignored with `--loop` active, a
-loaded drafter, prompts with images, `YSKN_Q4_GDN_ALIGN_TAIL=1`, HIP, or no host layers. Read once; any other value is off.
+processes all the chunks of the block. Blocks need at least 1025 new tokens, and the last chunk of a prompt always
+takes the usual path. A cancelled request stops at the end of the current block. Read once; any other value is off.
+
+Whether blocks can ever form is decided at load: host layers, all of them LNORD and without the PLE layer,
+`--loop` off, no drafter requested, `YSKN_Q4_GDN_ALIGN_TAIL` off, not HIP. Only then is extra VRAM reserved: at
+4096, 112 MiB plus one buffer the size of a host layer's experts (shared with `YSKN_Q4_PF_STAGE_HOST`). A drafter
+loaded later turns blocks off. A prompt with images is read without blocks; text appended after it can use them.
+
+If a block fails half done, the engine refuses every operation that uses, extends or saves the conversation (prompt
+reads, decoding, verify, truncate, state save, logits) with an error that says so, until it is reset or a full saved
+state is restored. This holds for the C ABI and the v2 API; the Python engine resets itself after a failed prefill.
+
+The output is meant to be bit-identical to the default order; `bench/qwen4_qualification/prefill_block.py` compares
+both (it needs `YSKN_Q4_HOST_EXPERT_LAYERS`). Prototype pending the GPU runs: not measured yet.
 
 ## The server
 

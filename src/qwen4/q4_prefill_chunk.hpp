@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace yskn_q4 {
 // Qualification only. Read once per process, like YSKN_Q4_PLE_PIPELINE.
@@ -96,18 +97,56 @@ inline int pf_block_size() {
 // k = min(block/512, (n_left - 1)/512): the last chunk of a prefill is never in a block, so the end
 // of a block never passes 512 * floor((n_left - 1)/512). A block forms when k >= 2, and with k < 2
 // today's path runs unchanged. Fallbacks (S10) keep today's path: the loop adapter, a loaded drafter,
-// active taps, HIP, images, the aligned tail option, fewer than one host layer, non-LNORD host layers,
+// active taps, HIP, the aligned tail option, fewer than one host layer, non-LNORD host layers,
 // a PLE layer among the host layers, or when layer checksums or hidden rows are requested.
+// Image chunks never get here: prefill_multimodal has its own loop.
 constexpr int pf_block_subchunks(int n_left, int block, bool loop_on, bool drafter_loaded, bool taps_active,
-                                 bool hip, bool images, bool align_tail, int host_layers, bool host_layers_lnord,
+                                 bool hip, bool align_tail, int host_layers, bool host_layers_lnord,
                                  bool host_layers_have_ple, bool diag_requested) {
   if (block != 1024 && block != 2048 && block != 4096) return 0;
-  if (loop_on || drafter_loaded || taps_active || hip || images || align_tail) return 0;
+  if (loop_on || drafter_loaded || taps_active || hip || align_tail) return 0;
   if (host_layers < 1 || !host_layers_lnord || host_layers_have_ple) return 0;
   if (diag_requested) return 0;
   int k = (n_left - 1) / 512;
   const int sub_cap = block / 512;
   if (k > sub_cap) k = sub_cap;
   return k >= 2 ? k : 0;
+}
+
+// S10: decided at load.  The rows of d_H_ to reserve for blocks, or 0 when blocks can never form in this
+// configuration; only a non-zero answer reserves extra memory.  The same fallbacks as the planner, which still
+// applies them at run time (a drafter loaded later).  The option itself is 0 on HIP.
+constexpr int pf_block_rows(int block, bool loop_on, bool drafter_requested, bool align_tail, int host_layers,
+                            bool host_layers_lnord, bool host_layers_have_ple) {
+  return pf_block_subchunks(block + 1, block, loop_on, drafter_requested, false, false, align_tail, host_layers,
+                            host_layers_lnord, host_layers_have_ple, false) > 0
+             ? block
+             : 0;
+}
+
+// S11: a block that fails half done leaves the layers at different positions.  The mark is set before the block
+// changes any state and cleared only by done(), after the block's last sync.  Leaving the block any other way
+// runs `drain` (it must not throw) and keeps the mark, so the engine refuses the state until a reset or a restore.
+template <class Drain>
+class PfBlockMark {
+ public:
+  PfBlockMark(bool& half_done, Drain drain) : half_done_(half_done), drain_(drain) { half_done_ = true; }
+  ~PfBlockMark() {
+    if (half_done_) drain_();
+  }
+  void done() { half_done_ = false; }
+  PfBlockMark(const PfBlockMark&) = delete;
+  PfBlockMark& operator=(const PfBlockMark&) = delete;
+
+ private:
+  bool& half_done_;
+  Drain drain_;
+};
+
+inline void pf_require_whole_state(bool half_done) {
+  if (half_done)
+    throw std::runtime_error(
+        "EngineQwen4: a large prefill block failed half done, so the conversation state is unusable; "
+        "call reset() or restore a full saved state");
 }
 }  // namespace yskn_q4

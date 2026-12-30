@@ -1,12 +1,13 @@
 """Compare large prefill blocks (YSKN_Q4_PF_BLOCK) with today's chunk order, in separate processes.
 
-Each case feeds one or more prompt parts to a reset engine and records the logits SHA-256 after every part
-and the greedy tokens after the last one. All of them must be identical. The run also fails when the
-number of blocks printed under YSKN_Q4_PROF_PREFILL is not the expected one, so a run whose block path was
-never used cannot pass. The child writes its result to a file, because the engine prints to stdout.
+Each case runs on a reset engine: text reads, a rewind to a checkpoint, a state save and restore, or a prompt with
+synthetic image embeddings (no vision model is loaded) followed by text.  The logits SHA-256 after every read and
+the greedy tokens after the last one must be identical.  The run also fails unless every read of 512 text tokens or
+more printed, under YSKN_Q4_PROF_PREFILL, exactly its expected blocks, sub-chunks and staging copies, so a run whose
+block path was never used cannot pass.  The child writes its result to a file, because the engine prints to stdout.
 
-GPU required: run it only when the GPU is free. Host expert layers and the expert cache come from the
-usual environment variables.
+GPU required: run it only when the GPU is free.  YSKN_Q4_HOST_EXPERT_LAYERS (required, not 0) and
+YSKN_Q4_EXPERT_CACHE_SLOTS (optional) are inherited from the caller.
 """
 import argparse
 import hashlib
@@ -21,9 +22,16 @@ from pathlib import Path
 
 N_GREEDY = 8
 SUB = 512
-# The last two append a second prompt part; the final one crosses position 2051, where sparse selection starts,
-# inside a block that does not begin at a multiple of 512.
-CASES = [[1024], [1100], [2048], [4096], [4097], [4700], [9000], [4700, 3000], [1500, 1100]]
+IMAGE_TOKEN = 248056  # kVisImageTokenId (src/qwen4/q4_vision.hpp)
+IMAGE_GRID = (1, 6, 2)  # 3 image tokens, and a rope delta of 0
+IMAGE_SEED = 20261230
+# A step that is a number reads that many new text tokens with one prefill.  "truncate:P" rewinds to P tokens,
+# "save_restore" saves the state, resets and restores it, "image" reads a short prompt with image embeddings.
+# [4700, 3000] and [1500, 1100] append; the latter crosses position 2051, where sparse selection starts, inside a
+# block that does not begin at a multiple of 512.  Position 1024 of a 1100-token read is a block's end and a
+# checkpoint, so the rewind replays nothing.
+CASES = [[1024], [1100], [2048], [4096], [4097], [4700], [9000], [4700, 3000], [1500, 1100],
+         [1100, "truncate:1024", 1100], [1500, "save_restore", 1100], ["image", 1100]]
 
 
 def expected_blocks(n, block):
@@ -38,19 +46,39 @@ def expected_blocks(n, block):
     return blocks, subs
 
 
-def count_blocks(stderr):
-    found = re.findall(r"prefill blocks: (\d+) \((\d+) sub-chunks\)", stderr or "")
-    return sum(int(b) for b, _ in found), sum(int(s) for _, s in found)
+def prefill_sizes(cases):
+    """Token counts of the reads that print a breakdown, in order: text prefills of SUB tokens or more."""
+    return [step for case in cases for step in case if isinstance(step, int) and step >= SUB]
 
 
-def compare(off, on, off_stderr, on_stderr, block, cases=CASES):
+def prefill_reports(stderr):
+    """(N, blocks, sub-chunks, staging copies) of each prefill breakdown, in print order."""
+    parts = re.split(r"=== PREFILL BREAKDOWN \(N=(\d+)", stderr or "")
+    reports = []
+    for n, body in zip(parts[1::2], parts[2::2]):
+        blocks = re.search(r"prefill blocks: (\d+) \((\d+) sub-chunks\)", body)
+        copies = re.search(r"staging copies: .*\((\d+) copies\)", body)
+        reports.append((int(n), int(blocks[1]) if blocks else 0, int(blocks[2]) if blocks else 0,
+                        int(copies[1]) if copies else 0))
+    return reports
+
+
+def compare(off, on, off_stderr, on_stderr, block, host_layers, cases=CASES):
     """Return the list of problems; empty means the block path ran and its output is identical."""
     problems = []
-    want = tuple(map(sum, zip(*(expected_blocks(n, block) for case in cases for n in case))))
-    if count_blocks(off_stderr) != (0, 0):
-        problems.append("the off run used blocks")
-    if count_blocks(on_stderr) != want:
-        problems.append(f"blocks used {count_blocks(on_stderr)}, expected {want}")
+    sizes = prefill_sizes(cases)
+    for name, stderr, size in (("off", off_stderr, None), ("block", on_stderr, block)):
+        reports = prefill_reports(stderr)
+        if [report[0] for report in reports] != sizes:
+            problems.append(f"{name} run: prefill breakdowns for N={[r[0] for r in reports]}, expected {sizes}")
+            continue
+        for i, (n, *got) in enumerate(reports):
+            blocks, subs = expected_blocks(n, size) if size else (0, 0)
+            # The profile counts marks: one per host layer and block, covering both matrices.
+            want = [blocks, subs, blocks * host_layers]
+            if got != want:
+                problems.append(f"{name} run, prefill {i} (N={n}): (blocks, sub-chunks, staging copies) "
+                                f"{tuple(got)}, expected {tuple(want)}")
     if len(off) != len(cases) or len(on) != len(cases):
         problems.append("missing cases")
     for case, a, b in zip(cases, off, on):
@@ -60,30 +88,68 @@ def compare(off, on, off_stderr, on_stderr, block, cases=CASES):
     return problems
 
 
-def child(args, tokens):
+def image_embeddings():
+    """Seeded synthetic embeddings of the 3 image tokens, as BF16 bit patterns [3, 2048]."""
     import numpy as np
+
+    values = 0.02 * np.random.default_rng(IMAGE_SEED).standard_normal((3, 2048))
+    return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+
+def run_case(engine, case, tokens):
+    """Run the steps of one case on a reset engine; the output to compare between the two runs."""
+    import numpy as np
+
+    engine.reset()
+    history, shas, times, tok, source = [], [], [], None, 0
+
+    def take(n):  # new text every time, also after a rewind
+        nonlocal source
+        source += n
+        return [tokens[i % len(tokens)] for i in range(source - n, source)]
+
+    for step in case:
+        if step == "save_restore":
+            buf = engine.host_buffer(engine.state_bytes())
+            try:
+                size = engine.save_state(buf)
+                engine.reset()
+                engine.restore_state(buf, size, list(history), tok)
+            finally:
+                buf.free()
+            continue
+        if isinstance(step, str) and step.startswith("truncate:"):
+            pos = int(step.partition(":")[2])
+            if not engine.truncate(pos) or engine.position() != pos:
+                raise ValueError(f"truncate to {pos} was not applied in case {case}")
+            del history[pos:]
+            continue
+        start = time.perf_counter_ns()
+        if step == "image":
+            text = take(32)
+            part = text[:16] + [IMAGE_TOKEN] * 3 + text[16:]
+            tok = engine.prefill_multimodal(part, image_embeddings(), [IMAGE_GRID])
+        else:
+            part = take(step)
+            tok = engine.prefill(part)
+        times.append(round((time.perf_counter_ns() - start) / 1e6, 3))
+        history += part
+        logits = np.asarray(engine.get_logits(), dtype=np.float32).copy()
+        if not np.isfinite(logits).all():
+            raise ValueError(f"nonfinite logits in case {case}")
+        shas.append(hashlib.sha256(logits.tobytes()).hexdigest())
+    greedy = [int(tok)]
+    for _ in range(N_GREEDY - 1):
+        greedy.append(int(engine.step(greedy[-1], use_graph=False)))
+    return {"case": case, "prefill_ms": times, "logits_sha256": shas, "greedy_tokens": greedy}
+
+
+def child(args, tokens):
     from yasakani.qwen4_native import Qwen4Engine
 
-    rows = []
     with Qwen4Engine(args.weights, args.ple, dll=str(args.library.resolve()), ple_mode="mmap",
                      max_ctx=args.max_ctx, use_graph=False) as engine:
-        for case in CASES:
-            engine.reset()
-            at, shas, times = 0, [], []
-            for n in case:
-                part = [tokens[i % len(tokens)] for i in range(at, at + n)]
-                at += n
-                start = time.perf_counter_ns()
-                tok = engine.prefill(part)
-                times.append(round((time.perf_counter_ns() - start) / 1e6, 3))
-                logits = np.asarray(engine.get_logits(), dtype=np.float32).copy()
-                if not np.isfinite(logits).all():
-                    raise ValueError(f"nonfinite logits in case {case}")
-                shas.append(hashlib.sha256(logits.tobytes()).hexdigest())
-            greedy = [int(tok)]
-            for _ in range(N_GREEDY - 1):
-                greedy.append(int(engine.step(greedy[-1], use_graph=False)))
-            rows.append({"case": case, "prefill_ms": times, "logits_sha256": shas, "greedy_tokens": greedy})
+        rows = [run_case(engine, case, tokens) for case in CASES]
     Path(args.result).write_text(json.dumps(rows), encoding="utf-8")
     return 0
 
@@ -100,6 +166,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.child:
         return child(args, json.loads(Path(__file__).with_name("tokens.json").read_bytes()))
+    value = os.environ.get("YSKN_Q4_HOST_EXPERT_LAYERS", "")
+    host_layers = int(value) if value.isdigit() else 0
+    if not host_layers:
+        print(json.dumps({"ok": False, "problems": [
+            "YSKN_Q4_HOST_EXPERT_LAYERS is unset or 0: blocks need host-resident expert layers"]}))
+        return 1
     rows, logs = {}, {}
     with tempfile.TemporaryDirectory(prefix="q4pf_block_") as tmp:
         for name in ("off", "block"):
@@ -117,7 +189,7 @@ def main(argv=None):
                 print(json.dumps({"ok": False, "problems": [f"{name} run failed with exit {proc.returncode}"]}))
                 return 1
             rows[name], logs[name] = json.loads(result.read_text(encoding="utf-8")), proc.stderr
-    problems = compare(rows["off"], rows["block"], logs["off"], logs["block"], args.block)
+    problems = compare(rows["off"], rows["block"], logs["off"], logs["block"], args.block, host_layers)
     print(json.dumps({"ok": not problems, "problems": problems, "block": args.block, "runs": rows}, indent=1))
     return 1 if problems else 0
 

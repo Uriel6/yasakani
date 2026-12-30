@@ -1224,66 +1224,53 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
                 xc_prefill ? "decode fills, prompt reads use the slots" : "decode only", c.check ? ", invariant check ON" : "");
     std::fflush(stdout);
   }
-  // Stage A (YSKN_Q4_PF_STAGE_HOST=1) and stage B (YSKN_Q4_PF_BLOCK=N): one VRAM staging buffer for
-  // the host-resident LNORD codes, allocated when either option is on (S10: S3 and S9 stay independent).
-  // Its own allocation, sized for the largest host layer. With stage A alone a non-LNORD host layer
-  // throws as today; with stage B alone it keeps today's path (S10) and no buffer is needed.
+  // S10: decided here, once, whether stage B blocks (YSKN_Q4_PF_BLOCK=N) can ever form; only then are the extra
+  // d_H_ rows and, on their behalf, the staging buffer reserved.  The planner uses this value, not the option, so
+  // a block can never exceed the rows allocated below.
+  bool host_layers_lnord = true;
+  for (int l = L_ - host_expert_layers_; l < L_; ++l) {
+    const auto& mw = layers_[size_t(l)].moe_lnord;
+    if (!layers_[size_t(l)].moe_is_lnord || !mw.w13_lno || !mw.w2_lno) host_layers_lnord = false;
+  }
+  pf_block_rows_ = yskn_q4::pf_block_rows(yskn_q4::pf_block_size(), loop_.on, !dflash2_path.empty(),
+                                          yskn_q4::align_prefill_tail(), host_expert_layers_, host_layers_lnord,
+                                          ple_layer_idx_ >= L_ - host_expert_layers_);
+  // Stage A (YSKN_Q4_PF_STAGE_HOST=1) and stage B: one VRAM staging buffer for the host-resident LNORD codes,
+  // allocated when either needs it (S3 and S9 stay independent).  Its own allocation, sized for the largest host layer.
   const bool stage_opt_on = yskn_q4::pf_stage_host_enabled();
-  const bool block_opt_on = yskn_q4::pf_block_size() != 0;
-  if ((stage_opt_on || block_opt_on) && host_expert_layers_ > 0) {
+  if ((stage_opt_on || pf_block_rows_ > 0) && host_expert_layers_ > 0) {
     std::vector<size_t> layer_bytes(static_cast<size_t>(host_expert_layers_));
-    bool all_lnord = true;
     for (int l = L_ - host_expert_layers_; l < L_; ++l) {
       const auto& mw = layers_[size_t(l)].moe_lnord;
-      if (!layers_[size_t(l)].moe_is_lnord || !mw.w13_lno || !mw.w2_lno) {
-        if (stage_opt_on)
-          throw std::runtime_error("YSKN_Q4_PF_STAGE_HOST: host layer " + std::to_string(l) + " is not LNORD");
-        all_lnord = false;
-      }
+      if (!layers_[size_t(l)].moe_is_lnord || !mw.w13_lno || !mw.w2_lno)
+        throw std::runtime_error("YSKN_Q4_PF_STAGE_HOST: host layer " + std::to_string(l) + " is not LNORD");
       layer_bytes[size_t(l - (L_ - host_expert_layers_))] =
           yskn_q4::pf_stage_layer_bytes(mw.E, mw.H, mw.I, mw.effective_k_w13(), mw.effective_k_w2());
     }
-    if (all_lnord) {
-      const size_t stage_bytes = yskn_q4::pf_stage_buffer_bytes(layer_bytes.data(), host_expert_layers_);
-      VramTag vt_pf("pf staging buffer");
-      try {
-        pf_stage_buf_ = static_cast<uint4*>(alloc_gpu(stage_bytes));
-      } catch (const std::runtime_error& ex) {
-        // Keeps the original text (a load out of device memory is recognised by it) and names what did not fit.
-        throw std::runtime_error(std::string(ex.what()) + " (prefill staging buffer: " + std::to_string(stage_bytes) +
-                                 " B (" + std::to_string(stage_bytes >> 20) + " MiB) for the largest host LNORD layer; " +
-                                 "unset YSKN_Q4_PF_STAGE_HOST / YSKN_Q4_PF_BLOCK or free VRAM)");
-      }
-      std::printf("[EngineQwen4] prefill staging buffer: %.1f MiB VRAM, sized for the largest host LNORD layer (%s)\n",
-                  double(stage_bytes) / 1048576.0,
-                  stage_opt_on ? "YSKN_Q4_PF_STAGE_HOST=1" : "YSKN_Q4_PF_BLOCK");
-      std::fflush(stdout);
+    const size_t stage_bytes = yskn_q4::pf_stage_buffer_bytes(layer_bytes.data(), host_expert_layers_);
+    VramTag vt_pf("pf staging buffer");
+    try {
+      pf_stage_buf_ = static_cast<uint4*>(alloc_gpu(stage_bytes));
+    } catch (const std::runtime_error& ex) {
+      // Keeps the original text (a load out of device memory is recognised by it) and names what did not fit.
+      const std::string unset = pf_block_rows_ == 0 ? "YSKN_Q4_PF_STAGE_HOST"
+                                : stage_opt_on ? "YSKN_Q4_PF_STAGE_HOST / YSKN_Q4_PF_BLOCK"
+                                               : "YSKN_Q4_PF_BLOCK";
+      throw std::runtime_error(std::string(ex.what()) + " (prefill staging buffer: " + std::to_string(stage_bytes) +
+                               " B (" + std::to_string(stage_bytes >> 20) + " MiB) for the largest host LNORD layer; " +
+                               "unset " + unset + " or free VRAM)");
     }
+    std::printf("[EngineQwen4] prefill staging buffer: %.1f MiB VRAM, sized for the largest host LNORD layer (%s)\n",
+                double(stage_bytes) / 1048576.0, stage_opt_on ? "YSKN_Q4_PF_STAGE_HOST=1" : "YSKN_Q4_PF_BLOCK");
+    std::fflush(stdout);
   }
   vram_trace_phase("activations", vram_bytes());
   VramTag vt_act("activations(kTmax)");
   d_ids_ = static_cast<int32_t*>(alloc_gpu(kTmax * sizeof(int32_t)));
   d_pos0_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
   d_tok_out_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
-  // S10: d_H_ holds the whole block's rows (32 KiB per token) only when YSKN_Q4_PF_BLOCK is on and the
-  // model qualifies (host layers exist, all LNORD, no PLE layer among them, aligned tail off, loop off).
-  // Otherwise it keeps today's kTmax rows. The scoped guard moves it per sub-chunk inside a block.
-  const int pf_block_rows =
-      (yskn_q4::pf_block_size() != 0 && host_expert_layers_ > 0 && !yskn_q4::align_prefill_tail() && !loop_.on &&
-       ple_layer_idx_ < L_ - host_expert_layers_)
-          ? yskn_q4::pf_block_size() : 0;
-  bool pf_rows_lnord = true;
-  if (pf_block_rows > 0) {
-    for (int l = L_ - host_expert_layers_; l < L_; ++l) {
-      const auto& mw = layers_[size_t(l)].moe_lnord;
-      if (!layers_[size_t(l)].moe_is_lnord || !mw.w13_lno || !mw.w2_lno) {
-        pf_rows_lnord = false;
-        break;
-      }
-    }
-  }
-  // The planner uses this value, not the option, so a block can never exceed the rows allocated here.
-  pf_block_rows_ = (pf_block_rows > 0 && pf_rows_lnord) ? pf_block_rows : 0;
+  // S10: d_H_ holds a whole block's rows (32 KiB per token) only when blocks can form, else today's kTmax rows.
+  // The scoped guard moves it per sub-chunk inside a block.
   const int d_h_rows = std::max(pf_block_rows_, int(kTmax));
   d_H_ = static_cast<float*>(alloc_gpu(size_t(d_h_rows) * 8192 * 4));
   d_Hn_ = static_cast<float*>(alloc_gpu(size_t(kTmax) * 8192 * 4));
@@ -2126,9 +2113,11 @@ void EngineQwen4::reset_state() {
   ck(cudaStreamSynchronize(st_), "reset sync");
   if (st_ple_) ck(cudaStreamSynchronize(st_ple_), "reset ple sync");
   ple_stage_busy_ = false;
+  pf_half_block_ = false;
 }
 
 void EngineQwen4::truncate_history(int new_pos) {
+  require_whole_state();
   hybrid_.truncate(new_pos);
 }
 
@@ -3841,6 +3830,7 @@ void EngineQwen4::prefill_pointer(const int32_t* ids, int n_tokens, const int32_
 
 int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk,
                              float* out_hidden) {
+  require_whole_state();
   const int N = static_cast<int>(ids.size());
   if (N < 0 || N > kv_limit_ - pos_) {
     throw std::runtime_error("EngineQwen4::prefill exceeds max_ctx");
@@ -3974,6 +3964,14 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     const int block_pos = pos_;
     pf_pos0_h_.resize(size_t(k));  // read by queued copies until the final sync
     for (int j = 0; j < k; ++j) pf_pos0_h_[size_t(j)] = block_pos + j * kSub;
+    // S11: from the first change of state to the final sync, a failure leaves the engine marked as unusable.
+    yskn_q4::PfBlockMark half_done(pf_half_block_, [this]() noexcept {
+      (void)cudaStreamSynchronize(st_);
+      if (st_ple_) (void)cudaStreamSynchronize(st_ple_);
+      (void)cudaGetLastError();  // the failure is already on its way up; keep it out of the next launch check
+      ple_stage_busy_ = false;
+      g_pf_prof.abort();
+    });
     for (int j = 0; j < k; ++j) {
       stage_chunk_inputs(kSub);
       {
@@ -4017,6 +4015,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
       ck(cudaGetLastError(), "prefill block host layer");
     }
     ck(cudaStreamSynchronize(st_), "prefill block sync");
+    half_done.done();
     if (do_pf_prof) {
       g_pf_prof.blocks += 1;
       g_pf_prof.block_subchunks += uint64_t(k);
@@ -4028,7 +4027,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
 #if !defined(YSKN_HIP_RDNA4)
     const int block_k = pf_stage_buf_ == nullptr ? 0 : yskn_q4::pf_block_subchunks(
         N - off, pf_block_rows_, loop_.on, dflash_ != nullptr, /*taps_active=*/false, /*hip=*/false,
-        /*images=*/rope_delta_ != 0, align_tail, host_expert_layers_, /*host_layers_lnord=*/true,
+        align_tail, host_expert_layers_, /*host_layers_lnord=*/true,
         /*host_layers_have_ple=*/ple_layer_idx_ >= first_host, out_chk != nullptr || out_hidden != nullptr);
     if (block_k > 0) {
       run_block(block_k);
@@ -4148,6 +4147,7 @@ int32_t EngineQwen4::prefill_multimodal(
   if (n_vis_toks == 0 && image_grids.empty() && video_grids.empty()) {
     return prefill(ids, out_chk);
   }
+  require_whole_state();
   const int N = int(ids.size());
   if (N <= 0) throw std::runtime_error("EngineQwen4::prefill_multimodal empty ids");
   if (N > kv_limit_ - pos_) {
@@ -4288,6 +4288,7 @@ int32_t EngineQwen4::prefill_multimodal(
 }
 
 int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draft) {
+  require_whole_state();
   if (pos_ + 1 > kv_limit_) {
     throw std::runtime_error("EngineQwen4::decode_one exceeds max_ctx");
   }
@@ -4379,6 +4380,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     return res;
   }
 
+  require_whole_state();  // the fallback above is refused by decode_one
   reserve_kv(pos_ + 8);  // verifier writes the whole tile, including rejected draft positions
   ensure_verify_buffers();
   maybe_capture_rolling_checkpoint();
@@ -4927,6 +4929,7 @@ void EngineQwen4::materialize_logits() {
 
 template <class Read>
 bool EngineQwen4::read_frontier_logits(Read&& read) {
+  require_whole_state();
   if (!has_frontier_logits()) return false;
   try {
     materialize_logits();
@@ -5061,6 +5064,7 @@ void EngineQwen4::verify_stage_m8_impl(
 }
 
 void EngineQwen4::verify_stage_m8(const int32_t* ids, int M, float* out_logits_opt, int32_t* out_argmax) {
+  require_whole_state();
   if (!ids || M < 1 || M > 8) {
     throw std::invalid_argument("EngineQwen4::verify_stage_m8 requires 1 <= M <= 8 and non-null ids");
   }
@@ -5083,6 +5087,7 @@ void EngineQwen4::verify_stage_m8(const int32_t* ids, int M, float* out_logits_o
 }
 
 void EngineQwen4::verify_commit_m8(int n_commit) {
+  require_whole_state();
   if (!staged_verify_active_) {
     throw std::runtime_error("EngineQwen4::verify_commit_m8: no staged verify pass");
   }
@@ -5105,6 +5110,7 @@ void EngineQwen4::verify_commit_m8(int n_commit) {
 void EngineQwen4::verify_batch_logits(
     const int32_t* tokens, int32_t n,
     float* logits_out, int32_t* argmax_out, float* top1_val_out) {
+  require_whole_state();
   if (!tokens || n < 1 || n > 8) {
     throw std::invalid_argument("EngineQwen4::verify_batch_logits requires 1 <= n <= 8 and non-null tokens");
   }
@@ -5178,6 +5184,7 @@ void EngineQwen4::verify_nll(
     const int32_t* tokens, int32_t n_tokens, int32_t eval_start,
     float* nll_out, int32_t* argmax_out, float* margin_out,
     int32_t* nonfinite_out) {
+  require_whole_state();
   if (!tokens || n_tokens < 2 || eval_start < 0 || eval_start >= n_tokens - 1) {
     throw std::invalid_argument("EngineQwen4::verify_nll requires n_tokens >= 2 and 0 <= eval_start < n_tokens - 1");
   }
@@ -5309,6 +5316,7 @@ void EngineQwen4::verify_nll(
 }
 
 void EngineQwen4::profile_decode(int iters) {
+  require_whole_state();
   if (iters <= 0 || int64_t(pos_) + iters + 4 > kv_limit_)
     throw std::invalid_argument("profile_decode exceeds max_ctx");
   reserve_kv(pos_ + iters + 4);
@@ -5717,6 +5725,7 @@ void EngineQwen4::profile_decode(int iters) {
 }
 
 void EngineQwen4::profile_verify_m8(int iters) {
+  require_whole_state();
   if (iters <= 0 || int64_t(pos_) + 4LL * iters + 20 > kv_limit_)
     throw std::invalid_argument("profile_verify_m8 exceeds max_ctx");
   reserve_kv(pos_ + 4 * iters + 20);
@@ -6295,11 +6304,13 @@ void EngineQwen4::state_segments(bool logits_valid, F&& f) const {
 }
 
 uint64_t EngineQwen4::state_bytes() const {
+  require_whole_state();
   if (pos_ < 1) throw Q4StateBadCall("state_bytes: the engine holds no conversation (position 0)");
   return q4_state_blob_bytes(state_config(), pos_);
 }
 
 uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
+  require_whole_state();
   if (pos_ < 1) throw Q4StateBadCall("state_save: the engine holds no conversation (position 0)");
   if (rope_delta_ != 0) throw Q4StateBadCall("state_save: multimodal (3D MRoPE) state is not saved");
   const Q4StateConfig cfg = state_config();
@@ -6390,6 +6401,7 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
     reset_token_history(pos_);
   }
   if (!hd.logits_unavailable) frontier_logits_.publish(pos_);
+  pf_half_block_ = false;  // S11: every segment was rewritten from a full saved state
   capture_prompt_boundary_checkpoint();
   trim_kv();
 }
@@ -6593,7 +6605,7 @@ bool EngineQwen4::capture_checkpoint_to_slot(int slot_idx) noexcept {
 }
 
 void EngineQwen4::capture_prompt_boundary_checkpoint() noexcept {
-  if (pos_ <= 0 || rope_delta_ != 0) return;
+  if (pf_half_block_ || pos_ <= 0 || rope_delta_ != 0) return;  // S11: nothing of a half-done block is saved
   const uint64_t ph = current_prefix_hash_at(pos_);
   if (ph == 0) return;
   const Q4StateConfig cfg = state_config();
@@ -6631,6 +6643,7 @@ void EngineQwen4::maybe_capture_rolling_checkpoint() noexcept {
 }
 
 bool EngineQwen4::truncate(int32_t new_pos) {
+  require_whole_state();
   if (new_pos < 0 || new_pos > pos_) {
     throw std::invalid_argument("EngineQwen4::truncate: new_pos out of range");
   }

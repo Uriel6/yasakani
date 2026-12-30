@@ -1437,6 +1437,7 @@ struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_e
 #include "q4_steer.hpp"
 #include "q4_vision.hpp"
 #include "q4_loop.hpp"
+#include "q4_prefill_chunk.hpp"
 #include "q4_state_blob.hpp"
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #include "q4_kv_vmm.hpp"
@@ -1632,6 +1633,9 @@ class EngineQwen4 {
                              std::vector<LayerChecksum>* out_chk = nullptr);
 
   void reset();
+  // Throws while a half-done large prefill block has left the state unusable (until reset() or state_restore).
+  // Every operation that uses, extends or saves the state calls it.
+  void require_whole_state() const { pf_require_whole_state(pf_half_block_); }
   void truncate_history(int new_pos);
   bool truncate(int32_t new_pos);
   int32_t prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk = nullptr,
@@ -1894,6 +1898,7 @@ class EngineQwen4 {
   int pf_staged_layer_ = -1;
   int pf_block_rows_ = 0;  // rows of d_H_ reserved for blocks; 0 = blocks off
   bool pf_block_host_run_ = false;
+  bool pf_half_block_ = false;  // S11: a block failed after changing the state
   Q4XCache xcache_{};  // experimental VRAM expert cache (YSKN_Q4_EXPERT_CACHE_SLOTS), zero = off
   size_t host_expert_bytes_ = 0;
   // YSKN_Q4_PF_STAGE_HOST=1 (Stage A): one VRAM staging buffer, its own allocation, sized for the largest host

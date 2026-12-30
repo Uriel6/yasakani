@@ -442,6 +442,7 @@ class Qwen4V2Adapter final : public yskn::IEngine,
     if (!out || max_out < 1) {
       throw std::invalid_argument("state_hash: invalid output buffer");
     }
+    eng_->require_whole_state();  // position 0 reads no logits, so ask here
     int n = 0;
     const int32_t pos = eng_->position();
     out[n++] = static_cast<uint64_t>(pos);
