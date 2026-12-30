@@ -71,4 +71,43 @@ constexpr size_t pf_stage_buffer_bytes(const size_t* layer_bytes, int n_layers) 
   }
   return m;
 }
+
+// Stage B (YSKN_Q4_PF_BLOCK=N): large prefill blocks for host-resident experts. Only N = 1024, 2048 or
+// 4096 form a block of N/512 full 512-token sub-chunks; anything else is off (S9). Read once per
+// process, like the stage A one. HIP keeps today's path.
+inline int pf_block_size() {
+#if defined(YSKN_HIP)
+  return 0;
+#else
+  static const int size = [] {
+    const char* v = std::getenv("YSKN_Q4_PF_BLOCK");
+    if (!v) return 0;
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0') return 0;              // not one whole decimal number
+    if (n != 1024 && n != 2048 && n != 4096) return 0;  // only these sizes form a block (S9)
+    return static_cast<int>(n);
+  }();
+  return size;
+#endif
+}
+
+// S9: how many full 512-token sub-chunks the next block takes, or 0 when today's path must run.
+// k = min(block/512, (n_left - 1)/512): the last chunk of a prefill is never in a block, so the end
+// of a block never passes 512 * floor((n_left - 1)/512). A block forms when k >= 2, and with k < 2
+// today's path runs unchanged. Fallbacks (S10) keep today's path: the loop adapter, a loaded drafter,
+// active taps, HIP, images, the aligned tail option, fewer than one host layer, non-LNORD host layers,
+// a PLE layer among the host layers, or when layer checksums or hidden rows are requested.
+constexpr int pf_block_subchunks(int n_left, int block, bool loop_on, bool drafter_loaded, bool taps_active,
+                                 bool hip, bool images, bool align_tail, int host_layers, bool host_layers_lnord,
+                                 bool host_layers_have_ple, bool diag_requested) {
+  if (block != 1024 && block != 2048 && block != 4096) return 0;
+  if (loop_on || drafter_loaded || taps_active || hip || images || align_tail) return 0;
+  if (host_layers < 1 || !host_layers_lnord || host_layers_have_ple) return 0;
+  if (diag_requested) return 0;
+  int k = (n_left - 1) / 512;
+  const int sub_cap = block / 512;
+  if (k > sub_cap) k = sub_cap;
+  return k >= 2 ? k : 0;
+}
 }  // namespace yskn_q4

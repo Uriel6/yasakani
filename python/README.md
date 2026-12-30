@@ -474,6 +474,16 @@ and the bytes copied per prefill. Stage A output is expected to be bit-identical
 `bench/qwen4_qualification/prefill_stage.py` compares the logits SHA-256 and the greedy tokens in separate
 processes (the variable is read once per process). Prototype pending the GPU runs: not measured yet.
 
+#### Experimental: large prefill blocks (`YSKN_Q4_PF_BLOCK`)
+
+`YSKN_Q4_PF_BLOCK=1024`, `2048` or `4096` reads long prompts in blocks when some layers keep their experts in host
+RAM. The layers in VRAM run in 512-token chunks as usual; then each host layer is copied to VRAM once and
+processes all the chunks of the block. The output is meant to be bit-identical to the default order;
+`bench/qwen4_qualification/prefill_block.py` compares both. Blocks need at least 1025 new tokens, and the last chunk of
+a prompt always takes the usual path. A cancelled request stops at the end of the current block. At 4096 it needs
+112 MiB of VRAM plus one buffer the size of a host layer's experts. It is ignored with `--loop` active, a
+loaded drafter, prompts with images, `YSKN_Q4_GDN_ALIGN_TAIL=1`, HIP, or no host layers. Read once; any other value is off.
+
 ## The server
 
 ```bat

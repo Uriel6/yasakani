@@ -1773,7 +1773,8 @@ class EngineQwen4 {
                       const int32_t* d_vis_pos_idx = nullptr, int n_vis_toks = 0,
                       bool lm_argmax_only = false,
                       bool allow_sh_overlap = true,
-                      bool prefill_qsa = false);
+                      bool prefill_qsa = false,
+                      int stop_layer = -1);
   Q4QsaRingSnapshot qsa_ring_snapshot(size_t qsa_idx) const;
   void ensure_verify_buffers();
   void verify_stage_m8_impl(const int32_t* tokens, int32_t n,
@@ -1886,6 +1887,13 @@ class EngineQwen4 {
   // YSKN_Q4_HOST_EXPERT_LAYERS=N: routed-expert codes (w13_lno / w2_lno) of the last N MoE layers live in pinned,
   // mapped host RAM (one cudaHostAlloc per tensor) and the kernels read them over PCIe (zero-copy).  0 = all in VRAM.
   int host_expert_layers_ = 0;
+  // Stage B (YSKN_Q4_PF_BLOCK): host array of pos0 values for the block path's queued d_pos0_ copies,
+  // so a copy never reads a pos_ that the scoped guard has already moved; the layer whose codes are
+  // in the staging buffer (stage once per block), and whether a host layer is running in a block.
+  std::vector<int32_t> pf_pos0_h_;
+  int pf_staged_layer_ = -1;
+  int pf_block_rows_ = 0;  // rows of d_H_ reserved for blocks; 0 = blocks off
+  bool pf_block_host_run_ = false;
   Q4XCache xcache_{};  // experimental VRAM expert cache (YSKN_Q4_EXPERT_CACHE_SLOTS), zero = off
   size_t host_expert_bytes_ = 0;
   // YSKN_Q4_PF_STAGE_HOST=1 (Stage A): one VRAM staging buffer, its own allocation, sized for the largest host
