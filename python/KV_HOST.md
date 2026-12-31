@@ -7,9 +7,9 @@ variable or set it to `off` to leave allocations and reads unchanged.
 
 `window` also keeps the last 65536 positions in a tagged VRAM window,
 which attention reads first. Use `window:W` to choose a different size;
-W must be a power of two at least 1024. The window is refilled after
-reset and `state_restore`. If it covers the entire context, host KV is
-disabled. HIP rejects `window`.
+W must be a power of two at least 1024. A reset empties the window and
+`state_restore` refills it. If it covers the entire context, host KV is
+disabled; otherwise HIP rejects `window`.
 
 The engine and planner accept the same raw, case-sensitive grammar:
 empty, `0` or `off`; `1` or `all`; `window` or `window:W`. W is ASCII
@@ -18,7 +18,8 @@ part is at most 2^30. Whitespace and signs are not accepted.
 
 With `YSKN_Q4_DYNAMIC_KV=1`, host KV codes bypass the VMM pages; the
 other dynamic KV allocations remain. The planner subtracts saved VRAM
-and counts pinned host RAM. `--host-expert-layers auto` may re-spend the
+and counts pinned host RAM. It does not choose a larger context because
+of the saving: ask for one with `--max-ctx`. `--host-expert-layers auto` may re-spend the
 freed VRAM on experts: pin the host expert layer count (for example,
 `--host-expert-layers 12`) if the goal is to keep that VRAM free.
 

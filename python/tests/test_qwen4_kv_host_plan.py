@@ -100,5 +100,31 @@ class KvHostPlanEnvironTest(unittest.TestCase):
                       "849 MiB of VRAM saved", notes)
 
 
+class KvHostFitTest(unittest.TestCase):
+    SMALL = dict(vram_total_mib=12288, vram_free_mib=11650, ram_total_mib=65536, ram_avail_mib=50000,
+                 ple_mode="mmap", os_name="posix")
+
+    def test_a_context_that_fits_only_with_host_kv_is_accepted(self):
+        for extra in (dict(profile="P4"), {}, dict(max_ctx=8192), dict(weights_bytes=int(plan.PROFILES["P4"].weights_mib * plan.MIB))):
+            with self.subTest(extra=extra):
+                self.assertEqual(plan.plan_qwen4(**self.SMALL, **extra, environ=env("all")).max_ctx, 8192)
+        with self.assertRaises(plan.Qwen4PlanError):
+            plan.plan_qwen4(**self.SMALL, profile="P4", environ=env("off"))
+
+    def test_a_context_that_fits_without_host_kv_does_not_change(self):
+        args = dict(self.SMALL, vram_total_mib=24576, vram_free_mib=20000)
+        off, on = (plan.plan_qwen4(**args, environ=env(v)) for v in ("off", "all"))
+        self.assertEqual((off.profile, off.max_ctx), (on.profile, on.max_ctx))
+
+    def test_host_ram_is_checked_at_the_context_limit_of_the_model(self):
+        args = dict(vram_total_mib=24576, vram_free_mib=23000, ram_total_mib=65536, ram_avail_mib=5000,
+                    profile="P4", ple_mode="mmap", os_name="posix", _host_expert_ctx_cap=32768)
+        for value in ("all", "window:64K"):
+            with self.subTest(value=value):
+                result = plan.plan_qwen4(**args, environ=env(value))
+                self.assertEqual(result.max_ctx, 32768)
+                self.assertEqual(any(n.startswith("KV host") for n in result.notes), value == "all")
+
+
 if __name__ == "__main__":
     unittest.main()

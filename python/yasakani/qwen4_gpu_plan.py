@@ -788,6 +788,17 @@ def _choose_profile_and_ctx(
     notes: List[str] = []
     loop_n = normalize_loop_passes(loop_passes)
 
+    def fits_with_host_kv(weights_mib: float, ctx: int) -> bool:
+        """``max_context_for_vram`` counts the whole KV in VRAM: with YSKN_Q4_KV_HOST, ``ctx`` may still fit."""
+        if kv_host_saved_vram_mib(ctx, loop_passes=loop_n, environ=environ) <= 0:
+            return False
+        _, need_free = estimate_total_vram_mib(
+            weights_mib, ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
+            total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
+            ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
+        )
+        return need_free <= free_vram_mib
+
     if weights_bytes is not None:
         prof = infer_profile_from_weights_bytes(weights_bytes)
         w_mib = float(weights_bytes) / MIB
@@ -808,6 +819,8 @@ def _choose_profile_and_ctx(
             total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
             ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
         )
+        if ctx < min_ctx and fits_with_host_kv(w_mib, min_ctx):
+            ctx = min_ctx
         if ctx < min_ctx:
             _, need = estimate_total_vram_mib(
                 w_mib, min_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
@@ -841,6 +854,8 @@ def _choose_profile_and_ctx(
             total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
             ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
         )
+        if ctx < min_ctx and fits_with_host_kv(w_mib, min_ctx):
+            ctx = min_ctx
         if ctx < min_ctx:
             _, need = estimate_total_vram_mib(
                 w_mib, min_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
@@ -867,6 +882,11 @@ def _choose_profile_and_ctx(
                 candidates.append((prof, int(requested_ctx)))
         elif ctx >= min_ctx:
             candidates.append((prof, ctx))
+
+    if not candidates:
+        need_ctx = int(requested_ctx or min_ctx)
+        candidates = [(p, need_ctx) for p in map(PROFILES.__getitem__, PROFILE_ORDER)
+                      if fits_with_host_kv(p.weights_mib, need_ctx)]
 
     if not candidates:
         p4 = PROFILES["P4"]
@@ -1149,13 +1169,13 @@ def plan_qwen4(
         notes.extend(vram_notes)
         overhead_mib, _, tight = _runtime_and_margin_mib(vram_total_mib, os_name=os_name)
 
-    # Apply the CLI's existing manifest limit before calculating the minimum N.
+    # Apply the CLI's existing manifest limit before calculating the minimum N and the pinned host RAM.
     # Do not feed it into the original profile/context selection policy.
-    if (host_env_value is None and host_request != "off" and max_ctx is None
+    _kvh_mode, _kvh_win = kv_host_setting(environ)
+    if (((host_env_value is None and host_request != "off") or _kvh_mode != "off") and max_ctx is None
             and _host_expert_ctx_cap is not None and _host_expert_ctx_cap > 0):
         chosen_ctx = min(chosen_ctx, _host_expert_ctx_cap)
     c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n, environ=environ)
-    _kvh_mode, _kvh_win = kv_host_setting(environ)
     _kvh_pinned = kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n, environ=environ)
     if _kvh_pinned > 0 and kv_code in (KV_ROTG4, "rotg4"):
         notes.append(f"KV host: RotG4 KV codes in pinned host RAM ({_kvh_pinned:.0f} MiB)"
