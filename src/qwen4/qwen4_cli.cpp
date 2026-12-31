@@ -41,6 +41,8 @@ int main(int argc, char** argv) {
   bool do_tap_scan = false;
   int bench_steps = 0;
   int bench_prompt = 64;
+  std::string bench_widths_json;
+  bool ple_mmap = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -59,6 +61,8 @@ int main(int argc, char** argv) {
     else if (a == "--verify-ref" && i + 1 < argc) ref_json = argv[++i];
     else if (a == "--bench" && i + 1 < argc) bench_steps = std::stoi(argv[++i]);
     else if (a == "--bench-prompt" && i + 1 < argc) bench_prompt = std::stoi(argv[++i]);
+    else if (a == "--bench-widths" && i + 1 < argc) bench_widths_json = argv[++i];
+    else if (a == "--ple-mmap") ple_mmap = true;
     else if (a == "--loop-adapter" && i + 1 < argc) loop_adapter_path = argv[++i];
     else if (a == "--loop-passes" && i + 1 < argc) loop_passes_str = argv[++i];
     else if (a == "--loop-omega" && i + 1 < argc) loop_omega_str = argv[++i];
@@ -67,7 +71,7 @@ int main(int argc, char** argv) {
     else if (a == "--steer" && i + 1 < argc) steer_specs.push_back(argv[++i]);
   }
   if (model_path.empty() || ple_path.empty()) {
-    std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--steer SPEC ...] [--loop-adapter <path>] [--loop-passes <1..8>] [--loop-omega <F>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512]\n");
+    std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--steer SPEC ...] [--loop-adapter <path>] [--loop-passes <1..8>] [--loop-omega <F>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512] [--bench-widths spec.json] [--ple-mmap]\n");
     return 2;
   }
   if (!loop_adapter_path.empty()) cli_set_env("YSKN_Q4_LOOP_ADAPTER", loop_adapter_path);
@@ -78,7 +82,7 @@ int main(int argc, char** argv) {
 
   try {
     auto t0 = std::chrono::steady_clock::now();
-    EngineQwen4 eng(model_path, ple_path, max_ctx, use_rotg4, dflash2_path);
+    EngineQwen4 eng(model_path, ple_path, max_ctx, use_rotg4, dflash2_path, ple_mmap ? 3 : 0);  // 3 = YSKN_Q4_PLE_MMAP
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     use_graph = use_graph && eng.graph_allowed();
     std::printf("Loaded in %.2fs (%s, graph=%d).\n", load_s, eng.backend_tag().c_str(), use_graph ? 1 : 0);
@@ -249,6 +253,57 @@ int main(int argc, char** argv) {
                       spec_ms / std::max(1, rounds), spec_ms, gen_toks * 1000.0 / spec_ms);
         }
         if (do_tap_scan) eng.set_dflash_tap_mode(1);
+      }
+    }
+
+    // Cost of a W-row verify + commit round against a plain decode step, on the same greedy tokens. One WIDTH_JSON line per arm.
+    if (!bench_widths_json.empty()) {
+      std::ifstream wf(bench_widths_json);
+      const auto spec = nlohmann::json::parse(wf);
+      const int warm = spec.at("warm").get<int>(), count = spec.at("tokens").get<int>(), tail = 8;
+      if (warm < 1 || count < 8) throw std::runtime_error("--bench-widths: warm >= 1 and tokens >= 8 required");
+      for (const auto& p : spec.at("prompts")) {
+        const auto ids = p.at("prompt_ids").get<std::vector<int32_t>>();
+        eng.reset();
+        std::vector<int32_t> ref{eng.prefill(ids)};
+        while (static_cast<int>(ref.size()) < warm + count + tail + 1) ref.push_back(eng.decode_one(ref.back(), true, false));
+        nlohmann::json arms = p.contains("arms") ? p.at("arms") : spec.value("arms", nlohmann::json::array());
+        if (arms.empty()) for (const int W : spec.at("widths").get<std::vector<int>>()) arms.push_back({{"width", W}});
+        for (size_t arm = 0; arm < arms.size(); ++arm) {
+          const int W = arms[arm].at("width").get<int>();
+          const bool fill = arms[arm].value("fill", false), profile = arms[arm].value("profile", false), m2 = arms[arm].value("m2", false);
+          eng.set_expert_cache_verify_fill(fill);
+          eng.set_verify_dense_m2(m2);
+          eng.reset();
+          int warm_bad = eng.prefill(ids) != ref[0], bad = 0, tail_bad = 0;
+          for (int i = 0; i < warm; ++i) warm_bad += eng.decode_one(ref[i], true, false) != ref[i + 1];
+          std::vector<double> ms;
+          const int used = (profile ? std::min(count, 48) : count) / W * W;
+          const auto before = eng.expert_cache_stats();
+          if (profile) eng.bench_profile_begin();
+          if (W == 1) {
+            for (int i = 0; i < used; ++i) {
+              const auto t0 = std::chrono::steady_clock::now();
+              const int32_t next = eng.decode_one(ref[warm + i], !profile, false);
+              ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+              bad += next != ref[warm + i + 1];
+            }
+          } else {
+            bad = eng.bench_verify_rounds(std::vector<int32_t>(ref.begin() + warm, ref.begin() + warm + used + 1), W, ms, !profile);
+          }
+          nlohmann::json ops = nlohmann::json::object();
+          if (profile) for (const auto& [name, total] : eng.bench_profile_end()) ops[name] = total * W / used;
+          const auto after = eng.expert_cache_stats();
+          // Plain decode after the arm: wrong committed state would show here.
+          for (int i = 0; i < tail; ++i) tail_bad += eng.decode_one(ref[warm + used + i], true, false) != ref[warm + used + i + 1];
+          nlohmann::json row = {{"prompt", p.at("name")}, {"prompt_tokens", ids.size()}, {"arm", arm}, {"width", W},
+                                {"fill", fill}, {"m2", m2}, {"profile", profile}, {"tokens", used}, {"mismatches", bad},
+                                {"warm_mismatches", warm_bad}, {"tail_mismatches", tail_bad},
+                                {"cache_hits", after.first - before.first}, {"cache_misses", after.second - before.second}, {"ms", ms}};
+          if (profile) row["ops_ms_per_round"] = ops;
+          std::printf("WIDTH_JSON %s\n", row.dump().c_str());
+          std::fflush(stdout);
+        }
       }
     }
 

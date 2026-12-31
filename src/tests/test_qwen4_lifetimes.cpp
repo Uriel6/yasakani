@@ -286,7 +286,8 @@ void launch_q4_moe_router_route(yskn_q4::Q4Weight const&, float const*, float co
 void launch_q4_moe_lnord_fused9(float const*, uint32_t const*, float const*, yskn_q4::Q4MoeLnordWeights const&, yskn_q4::Q4MoeLnordShared const*, yskn_q4::Q4MoeLnordHcDesc const*, float*, int, int, bool, yskn_q4::Q4MoeLnordWorkspace&, cudaStream_t, bool) {}
 void launch_q4_moe_nvfp4_fused9(__half const*, uint32_t const*, float const*, float const*, uint8_t const*, uint8_t const*, float const*, uint8_t const*, uint8_t const*, float const*, yskn_q4::Q4Weight const*, yskn_q4::Q4Weight const*, __half*, float*, int, int, int, int, cudaStream_t) {}
 void launch_q4_moe_nvfp4_turbo(float const*, uint32_t const*, float const*, uint8_t const*, uint8_t const*, float const*, uint8_t const*, uint8_t const*, float const*, float*, int, int, int, int, yskn_q4::Q4MoeTurboWorkspace&, cudaStream_t, int, yskn_q4::Q4MoeForcePath) {}
-void launch_q4_xcache_resolve_fill(yskn_q4::Q4XCache const&, int, uint32_t const*, cudaStream_t) {}
+void launch_q4_xcache_resolve_fill(yskn_q4::Q4XCache const&, int, uint32_t const*, cudaStream_t, int) {}
+bool q4_xcache_can_resolve(yskn_q4::Q4XCache const&, int) { return false; }
 void launch_q4_linear(yskn_q4::Q4Weight const&, float const*, __half const*, float*, int, cudaStream_t, bool) {}
 void launch_q4_quant_q8_prefill(float const*, int*, float*, int, int, cudaStream_t) {}
 void launch_q4_linear_q8_prepped(yskn_q4::Q4Weight const&, int const*, float const*, float*, int, cudaStream_t, bool) {}
@@ -333,6 +334,9 @@ cudaError_t q4_dense_gemv_lnord(yskn_q4::Q4DenseTurboWorkspace&, yskn_q4::Q4Lnor
 cudaError_t q4_dense_gemv_lnord_ext(yskn_q4::Q4LnordDenseWeightView const&, int8_t const*, float const*, float*, int, bool, cudaStream_t) { return cudaSuccess; }
 cudaError_t q4_dense_gemv_nvfp4(yskn_q4::Q4Nvfp4WeightView const&, __half const*, float*, int, bool, cudaStream_t) { return cudaSuccess; }
 cudaError_t q4_dense_gemv_q8(yskn_q4::Q4Q8WeightView const&, int const*, float const*, float*, int, bool, cudaStream_t) { return cudaSuccess; }
+cudaError_t q4_dense_gemv_q8_m2(yskn_q4::Q4Q8WeightView const&, int const*, float const*, float*, cudaStream_t) { return cudaSuccess; }
+cudaError_t q4_dense_gemv_bf16_m2(uint16_t const*, float const*, float*, int, int, cudaStream_t) { return cudaSuccess; }
+cudaError_t q4_lm_head_argmax_q8_m2(yskn_q4::Q4Q8WeightView const&, float const*, float*, int*, int*, cudaStream_t) { return cudaSuccess; }
 cudaError_t q4_dense_out_hc_lnord(yskn_q4::Q4DenseTurboWorkspace&, yskn_q4::Q4LnordDenseWeightView const&, float const*, yskn_q4::Q4HcCombineNormDesc const&, int, bool, bool, cudaStream_t) { return cudaSuccess; }
 cudaError_t q4_hc_pre_mxfp8(yskn_q4::Q4DenseTurboWorkspace&, yskn_q4::Q4Mxfp8WeightView const&, uint16_t const*, yskn_q4::Q4Mxfp8WeightView const&, float const*, __half const*, float*, __half*, float*, int, bool, bool, cudaStream_t) { return cudaSuccess; }
 cudaError_t q4_hc_pre_nvfp4(yskn_q4::Q4DenseTurboWorkspace&, yskn_q4::Q4Nvfp4WeightView const&, uint16_t const*, yskn_q4::Q4Nvfp4WeightView const&, float const*, __half const*, float*, __half*, float*, int, bool, bool, cudaStream_t) { return cudaSuccess; }

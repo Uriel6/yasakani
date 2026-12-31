@@ -267,6 +267,7 @@ struct PrefillProf {
     P_MLP_HC,
     P_LOGITS,
     P_DFLASH_KV,
+    P_XCACHE,
     P_NUM
   };
   static constexpr const char* kNames[P_NUM] = {
@@ -274,14 +275,16 @@ struct PrefillProf {
       "gdn.norm_gate (x30)", "gdn.out+hc (x30)", "qsa.qkv_idx (x10)", "qsa.prep (x10)",
       "qsa.idx_sel (x10)", "qsa.attn (x10)", "qsa.o+hc (x10)", "moe.router (x40)",
       "moe.routed (x40)", "pf.stage_copy", "moe.shared (x40)", "mlp.hc_comb (x40)", "final_hc+lm_head",
-      "dflash.commit_kv"
+      "dflash.commit_kv", "expert cache fill"
   };
-  struct Span { cudaEvent_t a, b; int cat; };
+  struct Span { cudaEvent_t a, b; int cat; bool host; };
   std::vector<Span> spans;
   bool active = false;
   uint64_t stage_bytes = 0;  // bytes copied into the staging buffer (YSKN_Q4_PF_STAGE_HOST), printed per prefill
   uint64_t blocks = 0;       // large prefill blocks formed (YSKN_Q4_PF_BLOCK), printed per prefill
   uint64_t block_subchunks = 0;  // 512-token sub-chunks run inside blocks
+  bool small = false;       // bench_profile: also mark steps of fewer than 64 tokens
+  bool host_layer = false;  // the MoE spans that follow belong to a layer with experts in host RAM
   static bool enabled() {
     static int v = -1;
     if (v < 0) {
@@ -303,6 +306,7 @@ struct PrefillProf {
     cudaEventCreate(&sp.a);
     cudaEventCreate(&sp.b);
     sp.cat = cat;
+    sp.host = host_layer && (cat == P_MOE_ROUTED || cat == P_MOE_SHARED || cat == P_XCACHE);
     cudaEventRecord(sp.a, s);
     spans.push_back(sp);
   }
@@ -1167,7 +1171,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     c.owner = static_cast<int32_t*>(alloc_gpu(size_t(c.S) * sizeof(int32_t)));
     c.stamp = static_cast<unsigned long long*>(alloc_gpu(size_t(c.S) * sizeof(unsigned long long)));
     c.clock = static_cast<unsigned long long*>(alloc_gpu(sizeof(unsigned long long)));
-    c.miss = static_cast<int32_t*>(alloc_gpu(17 * sizeof(int32_t)));
+    c.miss = static_cast<int32_t*>(alloc_gpu(65 * sizeof(int32_t)));
     c.stats = static_cast<unsigned long long*>(alloc_gpu(3 * sizeof(unsigned long long)));
     if (const char* ck_env = std::getenv("YSKN_Q4_EXPERT_CACHE_CHECK"); ck_env && std::atoi(ck_env) > 0) c.check = 1;
     // Test hook: start the clock elsewhere (e.g. 4294967000 to cross the 32-bit boundary within a run).
@@ -1193,7 +1197,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       ck(cudaMemcpy(c.stamp, h_stamp.data(), h_stamp.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache stamp");
     }
     ck(cudaMemcpy(c.clock, &clock0, sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache clock");
-    ck(cudaMemset(c.miss, 0, 17 * sizeof(int32_t)), "xcache miss");
+    ck(cudaMemset(c.miss, 0, 65 * sizeof(int32_t)), "xcache miss");
     ck(cudaMemset(c.stats, 0, 3 * sizeof(unsigned long long)), "xcache stats");
     ck(cudaMemcpy(e13, h_e13.data(), h_e13.size() * sizeof(void*), cudaMemcpyHostToDevice), "xcache eptr13");
     ck(cudaMemcpy(e2, h_e2.data(), h_e2.size() * sizeof(void*), cudaMemcpyHostToDevice), "xcache eptr2");
@@ -1220,6 +1224,8 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       }
     }
     xcache_ = c;
+    // Experimental: YSKN_Q4_EXPERT_CACHE_VERIFY=1 lets verify rounds of 2..4 rows resolve and fill the slots, as plain decode does.
+    if (const char* xv = std::getenv("YSKN_Q4_EXPERT_CACHE_VERIFY"); xv && std::atoi(xv) > 0) xcache_verify_fill_ = true;
     std::printf("[EngineQwen4] expert cache: %d slots (%.1f MiB VRAM) for the last %d host layers (%d..%d), %s%s\n",
                 c.S, double(pool_bytes) / 1048576.0, c.M, c.L0, L_ - 1,
                 xc_prefill ? "decode fills, prompt reads use the slots" : "decode only", c.check ? ", invariant check ON" : "");
@@ -2230,6 +2236,10 @@ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_
   if (T >= 2 && T <= ver_cap && w.dtype == DT_Q8_32 && (w.cols & 63) == 0) {
     const bool pdl_q8 = ((q4_get_pdl_mask() & 8) != 0);
     ck(q4_dense_quant_q8(x, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, w.cols, pdl_q8, st_), "quant_q8_m8");
+    if (T == 2 && verify_mode && verify_dense_m2_ && (w.cols & 1023) == 0) {
+      ck(q4_dense_gemv_q8_m2(as_q8_view(w), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, y, st_), "gemv_q8_m2");
+      return;
+    }
     launch_q4_linear_tc_m8(w, x, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, y, T, st_, false);
     return;
   }
@@ -2243,6 +2253,10 @@ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_
       ck(q4_dense_quant_q8(x, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, w.cols, use_pdl, st_), "quant_q8");
     }
     ck(q4_dense_gemv_q8(as_q8_view(w), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, y, T, use_pdl, st_), "gemv_q8");
+    return;
+  }
+  if (T == 2 && verify_mode && verify_dense_m2_ && w.dtype == DT_BF16 && w.rows > 512 && (w.cols & 255) == 0) {
+    ck(q4_dense_gemv_bf16_m2(static_cast<const uint16_t*>(w.data), x, y, w.rows, w.cols, st_), "gemv_bf16_m2");
     return;
   }
   if (T >= 2 && T <= 8 && (w.dtype == DT_BF16 || w.dtype == DT_MXFP8) && w.rows >= 64 && (w.cols & 31) == 0) {
@@ -2847,7 +2861,7 @@ void EngineQwen4::run_decoder_layer(
         }
 #else
         run_linear(lw.qsa_idx_qk, d_x_, d_x_h_, d_qsa_idx_tmp_, T, use_pdl_lin, qsa_reuse,
-                   attn_hc_q8_pre && lw.qsa_idx_qk.cols == H_);
+                   attn_hc_q8_pre && lw.qsa_idx_qk.cols == H_, verify_m8);
         launch_q4_qsa_concat_qkv_idx(d_qsa_qkv_tmp_, d_qsa_idx_tmp_, d_qsa_in_, T, st_);
 #endif
       }
@@ -3055,8 +3069,12 @@ void EngineQwen4::run_decoder_layer(
 #endif
                              );
   if (pf_prof) g_pf_prof.mark_b(st_);
-  if (T == 1 && xcache_.S > 0 && lid >= xcache_.L0 && lw.moe_is_lnord) {
-    launch_q4_xcache_resolve_fill(xcache_, lid - xcache_.L0, d_eid_, st_);
+  if (pf_prof) g_pf_prof.host_layer = xcache_.S > 0 && lid >= xcache_.L0;
+  const bool xc_verify = verify_m8 && T > 1 && xcache_verify_fill_ && lw.moe_lnord.w13_eptr_mt != nullptr && q4_xcache_can_resolve(xcache_, T);
+  if ((T == 1 || xc_verify) && xcache_.S > 0 && lid >= xcache_.L0 && lw.moe_is_lnord) {
+    if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_XCACHE, st_);
+    launch_q4_xcache_resolve_fill(xcache_, lid - xcache_.L0, d_eid_, st_, T);
+    if (pf_prof) g_pf_prof.mark_b(st_);
   }
   const bool do_steer_ffn = steer_.has_ffn(lid);
   const bool allow_lnord_hc = !do_steer_ffn || kLnordHcSteering;
@@ -3166,8 +3184,10 @@ void EngineQwen4::run_decoder_layer(
       mlp_hc.Hn_qx_next  = next_Hn ? hn_qx_dst : nullptr;
       mlp_hc.Hn_xsc_next = next_Hn ? hn_xsc_dst : nullptr;
       mlp_hc.eps         = eps_;
+      if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_ROUTED, st_);
       launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, &sh, &mlp_hc, nullptr,
                                  T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
+      if (pf_prof) g_pf_prof.mark_b(st_);
       mlp_hc_done = true;
     } else {
       const bool fuse_lnord_sh =
@@ -3224,8 +3244,10 @@ void EngineQwen4::run_decoder_layer(
           mlp_hc.sh_gu_contiguous = lw.sh_gu_contiguous;
         }
 #endif
+        if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_ROUTED, st_);
         launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, nullptr, &mlp_hc, nullptr,
                                    T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
+        if (pf_prof) g_pf_prof.mark_b(st_);
         mlp_hc_done = true;
       } else if (fuse_lnord_sh) {
         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_ROUTED, st_);
@@ -3452,7 +3474,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
   const bool use_pdl_hc = (T <= 8) && ((pmask & 1) != 0);
   const bool use_pdl_lin = (T == 1) && ((pmask & 8) != 0);
   const bool use_pdl_arg = (T == 1) && ((pmask & 32) != 0);
-  const bool pf_prof = (T >= 64) && g_pf_prof.active;
+  const bool pf_prof = (T >= 64 || g_pf_prof.small) && g_pf_prof.active;
 
   __half* hn_h_dst = (hc_is_nvfp4_ || hc_is_mxfp8_) ? d_Hn_h_ : nullptr;
   int32_t* hn_qx_dst = hc_is_q8_ ? d_Hn_qx_ : nullptr;
@@ -3731,6 +3753,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
     if (verify_m8) {
       // Batch-8 final HC + 1020-CTA Fused M=8 Tensor Core LM Head + Per-Token Argmax!
       // Skip 7.95 MB d_logits_8_ DRAM writes (get_logits() lazily computes 1-row logits from d_x_ if requested!).
+      if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_LOGITS, st_);
       run_hc_pre(final_hc_down_, nullptr, final_hc_up_,
                  d_Hn_, d_Hn_h_, d_Hn_qx_, d_Hn_xsc_,
                  d_x_, d_x_h_, nullptr, T, use_pdl_hc, false, nullptr, false, false, /*verify_mode=*/true);
@@ -3746,7 +3769,9 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
              "lmhead_q8_screen_mN");
         } else
 #endif
-        {
+        if (T == 2 && verify_dense_m2_ && lm_head_.cols == 2048) {
+          ck(q4_lm_head_argmax_q8_m2(as_q8_view(lm_head_), d_x_, d_arg_val_, d_arg_idx_, d_ver_toks_out_, st_), "lmhead_q8_m2");
+        } else {
           ck(q4_dense_quant_q8(d_x_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, H_, (pmask & 32) != 0, st_), "quant_q8_lm8");
           launch_q4_lm_head_tc_m8_argmax(lm_head_, d_x_, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp,
                                          nullptr, d_arg_val_, d_arg_idx_, d_ver_toks_out_, T, st_);
@@ -3758,6 +3783,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
         run_linear(lm_head_, d_x_, d_x_h_, d_logits_8_, T, /*use_pdl=*/false);
         launch_q4_argmax_batch(d_logits_8_, V_, T, d_arg_val_, d_arg_idx_, d_ver_toks_out_, st_);
       }
+      if (pf_prof) g_pf_prof.mark_b(st_);
     } else {
       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_LOGITS, st_);
       const float* hn_last = d_Hn_ + size_t(T - 1) * 8192;
@@ -5724,6 +5750,101 @@ void EngineQwen4::profile_decode(int iters) {
   for (auto& sp : spans) { cudaEventDestroy(sp.a); cudaEventDestroy(sp.b); }
   cudaEventDestroy(step_start);
   cudaEventDestroy(step_end);
+}
+
+void EngineQwen4::set_verify_dense_m2(bool on) {
+  sync_streams_quiescent();
+  destroy_graph();  // captured verify graphs contain the choice
+  verify_dense_m2_ = on;
+}
+
+void EngineQwen4::set_expert_cache_verify_fill(bool on) {
+  sync_streams_quiescent();
+  destroy_graph();  // captured verify graphs contain the choice
+  xcache_verify_fill_ = on;
+}
+
+std::pair<unsigned long long, unsigned long long> EngineQwen4::expert_cache_stats() {
+  unsigned long long st[3] = {};
+  if (xcache_.stats) {
+    sync_streams_quiescent();
+    ck(cudaMemcpy(st, xcache_.stats, sizeof(st), cudaMemcpyDeviceToHost), "xcache stats d2h");
+    if (st[2]) throw std::runtime_error("expert cache invariant violations: " + std::to_string(st[2]));
+  }
+  return {st[0], st[1]};
+}
+
+void EngineQwen4::bench_profile_begin() {
+  sync_streams_quiescent();
+  g_pf_prof.abort();
+  g_pf_prof.active = g_pf_prof.small = true;
+}
+
+std::vector<std::pair<std::string, double>> EngineQwen4::bench_profile_end() {
+  sync_streams_quiescent();
+  double sum[2][PrefillProf::P_NUM] = {};
+  for (auto& sp : g_pf_prof.spans) {
+    float ms = 0.0f;
+    ck(cudaEventElapsedTime(&ms, sp.a, sp.b), "bench profile elapsed");
+    sum[sp.host][sp.cat] += ms;
+  }
+  g_pf_prof.abort();
+  g_pf_prof.small = g_pf_prof.host_layer = false;
+  std::vector<std::pair<std::string, double>> out;
+  for (int host = 0; host < 2; ++host)
+    for (int c = 0; c < PrefillProf::P_NUM; ++c)
+      if (sum[host][c] > 0.0) out.emplace_back(std::string(PrefillProf::kNames[c]) + (host ? " [host layers]" : ""), sum[host][c]);
+  return out;
+}
+
+int EngineQwen4::bench_verify_rounds(const std::vector<int32_t>& seq, int W, std::vector<double>& round_ms, bool use_graph) {
+  const int rounds = W > 0 ? (static_cast<int>(seq.size()) - 1) / W : 0;
+  if (W < 2 || W > 8 || rounds < 1 || loop_.on || dflash_ || !graph_allowed_)
+    throw std::invalid_argument("bench_verify_rounds needs 2 <= W <= 8, seq longer than W, graphs on, no loop and no drafter");
+  if (int64_t(pos_) + int64_t(rounds) * W + 8 > kv_limit_)
+    throw std::invalid_argument("bench_verify_rounds exceeds max_ctx");
+  require_whole_state();
+  reserve_kv(pos_ + rounds * W + 8);
+  ensure_verify_buffers();
+  cudaGraphExec_t graph = nullptr;
+  bool graph_sparse = false;
+  int graph_gcap = 0, mismatches = 0;
+  for (int r = 0; r < rounds; ++r) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int32_t* ids = seq.data() + size_t(r) * W;
+    int32_t ids8[8];
+    for (int i = 0; i < 8; ++i) ids8[i] = ids[std::min(i, W - 1)];
+    maybe_capture_rolling_checkpoint();
+    frontier_logits_.invalidate();
+    const int pos0 = pos_;
+    const bool sparse_now = q4_qsa_is_sparse(pos0 + W - 1);
+    const int gcap = sparse_now ? std::min((max_ctx_ + 3) / 4, (((pos0 + W) / 4 + 4095) / 4096) * 4096) : 0;
+    Q4DFlash2::set_verify_ids8_pos_async(d_ids_, ids8, d_pos0_, pos0, st_);
+    if (ple_is_mmap_) stage_ple_mmap_async(ids8, W);
+    if (use_graph && (!graph || graph_sparse != sparse_now || gcap > graph_gcap)) {
+      if (graph) { cudaGraphExecDestroy(graph); graph = nullptr; }
+      Q4GraphCaptureGuard cg(st_);
+      cg.begin(cudaStreamCaptureModeRelaxed, "bench verify beginCapture");
+      forward_tokens(W, true, nullptr, gcap, /*verify_m8=*/true);
+      cg.end_and_instantiate(&graph, "bench verify endCapture", "bench verify graphInstantiate");
+      graph_sparse = sparse_now;
+      graph_gcap = gcap;
+    }
+    if (use_graph) {
+      ck(cudaGraphLaunch(graph, st_), "bench verify graphLaunch");
+    } else {
+      forward_tokens(W, true, nullptr, gcap, /*verify_m8=*/true);
+      ck(cudaGetLastError(), "bench verify forward_tokens");
+    }
+    ck(cudaMemcpyAsync(h_ver_pin_ + kVerMaxT, d_ver_toks_out_, W * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "bench verify d2h");
+    ck(cudaStreamSynchronize(st_), "bench verify sync");
+    ple_stage_busy_ = false;
+    for (int i = 0; i < W; ++i) mismatches += h_ver_pin_[kVerMaxT + i] != ids[i + 1];
+    commit_verify_tokens(ids8, W, pos0);
+    round_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+  if (graph) cudaGraphExecDestroy(graph);
+  return mismatches;
 }
 
 void EngineQwen4::profile_verify_m8(int iters) {
