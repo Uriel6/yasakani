@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import struct
 from pathlib import Path
@@ -17,6 +18,13 @@ OUTPUTS = {'q_proj': 8192, 'k_proj': 512, 'v_proj': 512, 'o_proj': 2048}
 KEY = re.compile(r'base_model\.model\.model\.(?:language_model\.)?layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.lora_([AB])\.weight\Z')
 
 
+def _unique(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError('duplicate key in the safetensors header')
+    return out
+
+
 def _read_tensors(path):
     raw = Path(path).read_bytes()
     if len(raw) < 8:
@@ -24,7 +32,7 @@ def _read_tensors(path):
     length, = struct.unpack_from('<Q', raw)
     if length > len(raw) - 8:
         raise ValueError('invalid safetensors header length')
-    header = json.loads(raw[8:8 + length])
+    header = json.loads(raw[8:8 + length], object_pairs_hook=_unique)
     if not isinstance(header, dict):
         raise ValueError('invalid safetensors header')
     data = memoryview(raw)[8 + length:]
@@ -32,6 +40,8 @@ def _read_tensors(path):
     ranges = []
     for name, info in header.items():
         if name == '__metadata__':
+            if not isinstance(info, dict) or any(not isinstance(x, str) for x in info.values()):
+                raise ValueError('invalid safetensors metadata: expected strings')
             continue
         if not isinstance(info, dict):
             raise ValueError(f'invalid tensor descriptor: {name}')
@@ -68,18 +78,29 @@ def _write_tensors(path, tensors, metadata):
     payload = []
     offset = 0
     for name, tensor in tensors.items():
-        a = np.asarray(tensor, dtype='<f2', order='C')
+        with np.errstate(over='ignore', invalid='ignore'):
+            a = np.asarray(tensor, dtype='<f2', order='C')
+        if not np.isfinite(a).all():
+            raise ValueError(f'{name} has values that are not finite in FP16')
         raw = a.tobytes()
         header[name] = {'dtype': 'F16', 'shape': list(a.shape), 'data_offsets': [offset, offset + len(raw)]}
         offset += len(raw)
         payload.append(raw)
     encoded = json.dumps(header, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
     encoded += b' ' * (-len(encoded) % 8)
-    with open(path, 'wb') as f:
-        f.write(struct.pack('<Q', len(encoded)))
-        f.write(encoded)
-        for raw in payload:
-            f.write(raw)
+    # Write next to the output and rename: a failure keeps the previous file.
+    path = Path(path).resolve()
+    temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    try:
+        with open(temporary, 'xb') as f:
+            f.write(struct.pack('<Q', len(encoded)))
+            f.write(encoded)
+            for raw in payload:
+                f.write(raw)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def convert(config_path, tensor_path, output_path, *, source=None, source_revision=None):
@@ -88,6 +109,8 @@ def convert(config_path, tensor_path, output_path, *, source=None, source_revisi
     config = json.loads(config_path.read_text(encoding='utf-8'))
     if not isinstance(config, dict):
         raise ValueError('adapter config must be an object')
+    if config.get('peft_type', 'LORA') != 'LORA':
+        raise ValueError(f"unsupported peft_type {config['peft_type']}: expected LORA")
     targets = config.get('target_modules')
     if not isinstance(targets, list) or not targets or any(x not in MODULES for x in targets):
         raise ValueError('unsupported target_modules: only q_proj, k_proj, v_proj, o_proj are supported')

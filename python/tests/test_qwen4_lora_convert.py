@@ -258,6 +258,70 @@ class ConvertTests(unittest.TestCase):
         self.assertIn('target', p.stderr.lower())
         self.assertFalse(out.exists())
 
+    def refused(self, out, message):
+        """The CLI refuses the input and leaves what was at ``out``."""
+        out.write_bytes(b'keep')
+        p = self.cli(self.root, '-o', out)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn(message, p.stderr)
+        self.assertEqual(out.read_bytes(), b'keep')
+
+    def test_values_outside_fp16_are_refused(self):
+        key = next(iter(self.arrays))
+        for value in (70000, float('nan'), float('inf')):
+            with self.subTest(value=value):
+                self.arrays[key].flat[0] = value
+                self.write_input()
+                self.refused(self.root / 'out', 'not finite in FP16')
+        self.arrays[key].flat[0] = 65504
+        self.write_input()
+        self.assertEqual(self.cli(self.root, '-o', self.root / 'max').returncode, 0)
+
+    def test_malformed_header_is_refused(self):
+        self.write_input()
+        path = self.root / 'adapter_model.safetensors'
+        raw = path.read_bytes()
+        n, = struct.unpack_from('<Q', raw)
+        for prefix, message in ((json.dumps(next(iter(self.arrays))) + ':{},', 'duplicate key'),
+                                ('"__metadata__":{"x":1},', 'invalid safetensors metadata')):
+            with self.subTest(message=message):
+                header = b'{' + prefix.encode() + raw[9:8 + n]
+                path.write_bytes(struct.pack('<Q', len(header)) + header + raw[8 + n:])
+                self.refused(self.root / 'out', message)
+
+    def test_other_peft_types_are_refused(self):
+        self.config['peft_type'] = 'ADALORA'
+        self.write_input()
+        self.refused(self.root / 'out', 'unsupported peft_type')
+        self.config['peft_type'] = 'LORA'
+        self.write_input()
+        self.assertEqual(self.cli(self.root, '-o', self.root / 'lora').returncode, 0)
+
+    def test_output_hard_linked_to_the_input_keeps_the_input(self):
+        self.write_input()
+        path = self.root / 'adapter_model.safetensors'
+        before = path.read_bytes()
+        out = self.root / 'out'
+        out.hardlink_to(path)
+        self.assertEqual(self.cli(self.root, '-o', out).returncode, 0)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(load(out)[0]['format'], 'yskn-q4-lora-v1')
+
+    @unittest.skipIf(sys.platform == 'win32', 'needs RLIMIT_FSIZE')
+    def test_failed_write_keeps_the_previous_output(self):
+        self.write_input()
+        out = self.root / 'out'
+        out.write_bytes(b'keep')
+        files = sorted(p.name for p in self.root.iterdir())
+        code = ('import resource, runpy, signal, sys; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); '
+                'resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096)); sys.argv = sys.argv[1:]; '
+                'runpy.run_path(sys.argv[0], run_name="__main__")')
+        p = subprocess.run([sys.executable, '-B', '-c', code, str(SCRIPT), str(self.root), '-o', str(out)],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(out.read_bytes(), b'keep')
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), files)
+
 
 if __name__ == '__main__':
     unittest.main()
