@@ -493,6 +493,9 @@ state is restored. This holds for the C ABI and the v2 API; the Python engine re
 The output is meant to be bit-identical to the default order; `bench/qwen4_qualification/prefill_block.py` compares
 both (it needs `YSKN_Q4_HOST_EXPERT_LAYERS`). Prototype pending the GPU runs: not measured yet.
 
+`--host-expert-layers auto` counts these buffers when it chooses how many layers go to host RAM. With a fixed number of layers,
+leave that memory free yourself.
+
 ## The server
 
 ```bat

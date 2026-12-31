@@ -866,6 +866,18 @@ def _choose_profile_and_ctx(
     return prof, ctx, prof.weights_mib, notes
 
 
+def prefill_block_mib(environ, layer_bytes, max_ctx, *, drafter="off", loop_passes=1) -> float:
+    """VRAM the engine adds for ``YSKN_Q4_PF_BLOCK`` with host expert layers; 0 when blocks cannot form.
+
+    One staging buffer of the largest layer plus 32 KiB of hidden state for each row above the usual 512.
+    """
+    value = environ.get("YSKN_Q4_PF_BLOCK")
+    if (value not in ("1024", "2048", "4096") or max_ctx < 1025 or loop_passes > 1
+            or (drafter or "off").strip().lower() not in ("off", "none", "")):
+        return 0.0
+    return max(layer_bytes) / MIB + (int(value) - 512) * 32 / 1024
+
+
 def _host_expert_layer_bytes(weights_path: Optional[str | os.PathLike[str]]) -> List[int]:
     """Code bytes per physical layer, excluding scales and shared experts."""
     try:
@@ -1139,6 +1151,11 @@ def plan_qwen4(
             if cache_env_value is None and isinstance(cache_request, int):
                 # An explicit slot count costs VRAM: cover it with more host layers (slot = the largest expert).
                 deficit_mib += cache_request * max(layer_bytes) / 256 / MIB
+            if deficit_mib > 0:  # blocks need host layers, so a plan without any reserves nothing
+                block_mib = prefill_block_mib(env, layer_bytes, chosen_ctx, drafter=drafter, loop_passes=loop_n)
+                if block_mib:
+                    deficit_mib += block_mib
+                    notes.append(f"prefill blocks: {block_mib:.0f} MiB of VRAM reserved (YSKN_Q4_PF_BLOCK)")
             while host_mib < deficit_mib and host_n < 40:
                 host_n += 1
                 host_mib += layer_bytes[40 - host_n] / MIB
