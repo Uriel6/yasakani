@@ -339,7 +339,9 @@ def _add_steer_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--steer", action="append", default=None, metavar="SPEC",
                     help="directional steering file and optional overrides FILE[:scale=S,attn=A,ffn=F,norm=0|1] "
                          "(repeatable, stacked in order; or $YASAKANI_STEER separated by ';').  Supports steer_v1 "
-                         ".safetensors and raw .f32 [num_layers, hidden_size] on Qwen4-35B-A3B")
+                         ".safetensors and raw .f32 [num_layers, hidden_size] on Qwen4-35B-A3B.  With `yasakani serve`, "
+                         "$YASAKANI_STEER_PROFILES (NAME=SPEC separated by ';') adds profiles a request may choose by name "
+                         "in its steer field")
 
 
 def _add_wide_args(sp: argparse.ArgumentParser) -> None:
