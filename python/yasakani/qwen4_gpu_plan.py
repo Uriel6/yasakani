@@ -1245,6 +1245,12 @@ def plan_qwen4(
                     f"needs {pinned_mib:.1f} MiB of pinned host RAM, {available} available"
                 )
             notes = [note for note in notes if "trying anyway" not in note]
+    if (_kvh_pinned > 0 and kv_code in (KV_ROTG4, "rotg4") and ram_avail_mib is not None
+            and (host_env_value is not None or host_n == 0)):
+        # The check above only runs when the planner itself puts expert layers in host RAM.
+        pinned_mib = _kvh_pinned + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0)
+        if pinned_mib + 2048 > ram_avail_mib:
+            raise Qwen4PlanError(f"needs {pinned_mib:.1f} MiB of pinned host RAM, {ram_avail_mib:.1f} available")
     if host_env_value is not None and cache_env_value is None and isinstance(cache_request, int) and host_n > 0:
         # Host layers fixed by YSKN_Q4_HOST_EXPERT_LAYERS: the slots are not budgeted (as with the layers themselves).
         cache_slots = min(cache_request, host_n * 256)

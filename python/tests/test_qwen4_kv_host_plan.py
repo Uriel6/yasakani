@@ -79,6 +79,17 @@ class KvHostPlanEnvironTest(unittest.TestCase):
         notes = self.plan_notes(env("all"), env("off"))
         self.assertFalse(any(n.startswith("KV host") for n in notes), notes)
 
+    def test_low_host_ram_is_refused_without_host_expert_layers(self):
+        low = dict(self.ARGS, ram_avail_mib=3000)
+        with self.assertRaisesRegex(plan.Qwen4PlanError, "MiB of pinned host RAM, 3000.0 available"):
+            plan.plan_qwen4(**low, environ=env("all"))
+        plan.plan_qwen4(**low, environ=env("off"))
+
+    def test_low_host_ram_is_refused_when_the_environment_fixes_the_layers(self):
+        low = dict(self.ARGS, ram_avail_mib=3000)
+        with self.assertRaisesRegex(plan.Qwen4PlanError, "MiB of pinned host RAM, 3000.0 available"):
+            plan.plan_qwen4(**low, environ={**env("all"), "YSKN_Q4_HOST_EXPERT_LAYERS": "4"})
+
     def test_window_covering_the_context_has_no_note(self):
         notes = self.plan_notes(env("off"), env("window:256K"))
         self.assertFalse(any(n.startswith("KV host") for n in notes), notes)
