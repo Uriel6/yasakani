@@ -1388,6 +1388,44 @@ k_dt_gemv_q8_m1(
   }
 }
 
+// ---- Q8_32 M=2: k_dt_gemv_q8_m1's one-row-per-warp loop with two inputs per weight read (short verify rounds). ----
+// K must be a multiple of 1024. Lanes add the same blocks in the same order as the M=1 loop.
+__global__ void __launch_bounds__(128, 6)
+k_dt_gemv_q8_m2(
+    const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
+    const int32_t* qx, const float* xsc,
+    float* __restrict__ Y, int N, int K) {
+  const int lane   = threadIdx.x & 31;
+  const int blks   = K >> 5;
+  const int row_i4 = blks * 2;
+  const int4* W_i4 = reinterpret_cast<const int4*>(Wq);
+  const int4* X0   = reinterpret_cast<const int4*>(qx);
+  const int4* X1   = X0 + row_i4;
+  const int step   = static_cast<int>(gridDim.x) * 4;
+  for (int r = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(threadIdx.x >> 5); r < N; r += step) {
+    const int4*   wp = W_i4 + static_cast<size_t>(r) * row_i4;
+    const __half* sp = Ws   + static_cast<size_t>(r) * blks;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    #pragma unroll 1
+    for (int base = 0; base < blks; base += 32) {
+      const int i4 = base * 2 + lane;
+      const int4 wA = dt_ldl2pf_i4(wp + i4);
+      const int4 wB = dt_ldl2pf_i4(wp + i4 + 32);
+      const float ws = __half2float(__ldg(sp + base + lane));
+      const int d0 = dt_dp4a_32_coalesced_warp(wA, wB, dt_ldca_i4(X0 + i4), dt_ldca_i4(X0 + i4 + 32), lane);
+      acc0 = fmaf(static_cast<float>(d0), ws * dt_ldca_f32(xsc + base + lane), acc0);
+      const int d1 = dt_dp4a_32_coalesced_warp(wA, wB, dt_ldca_i4(X1 + i4), dt_ldca_i4(X1 + i4 + 32), lane);
+      acc1 = fmaf(static_cast<float>(d1), ws * dt_ldca_f32(xsc + blks + base + lane), acc1);
+    }
+    acc0 = dt_warp_sum(acc0);
+    acc1 = dt_warp_sum(acc1);
+    if (lane == 0) {
+      Y[r] = acc0;
+      Y[static_cast<size_t>(N) + r] = acc1;
+    }
+  }
+}
+
 #if defined(YSKN_HIP_RDNA4)
 using dt_v4i_hip = int __attribute__((ext_vector_type(4)));
 using dt_v4u_ab_hip = unsigned int __attribute__((ext_vector_type(4)));
@@ -5454,6 +5492,113 @@ k_dt_lm_argmax_stage2(
   if constexpr (UsePDL) dt_pdl_trigger();
 }
 
+// ---- BF16 M=2: one matrix row per warp, each weight read once for two inputs (short verify rounds). ----
+__global__ void __launch_bounds__(128, 6)
+k_dt_gemv_bf16_m2(const uint16_t* __restrict__ W, const float* X, float* __restrict__ Y, int N, int K) {
+  const int lane = threadIdx.x & 31;
+  const int k8   = K >> 3;
+  const float4* X0 = reinterpret_cast<const float4*>(X);
+  const float4* X1 = X0 + (K >> 2);
+  const int r = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(threadIdx.x >> 5);
+  if (r >= N) return;
+  const uint4* wp = reinterpret_cast<const uint4*>(W + static_cast<size_t>(r) * K);
+  float acc0 = 0.0f, acc1 = 0.0f;
+  #pragma unroll 1
+  for (int i = lane; i < k8; i += 32) {
+    const uint4 wv = __ldg(wp + i);
+    acc0 += dt_bf16_dot8(wv, dt_ldca_f4(X0 + 2 * i), dt_ldca_f4(X0 + 2 * i + 1));
+    acc1 += dt_bf16_dot8(wv, dt_ldca_f4(X1 + 2 * i), dt_ldca_f4(X1 + 2 * i + 1));
+  }
+  acc0 = dt_warp_sum(acc0);
+  acc1 = dt_warp_sum(acc1);
+  if (lane == 0) {
+    Y[r] = acc0;
+    Y[static_cast<size_t>(N) + r] = acc1;
+  }
+}
+
+// ---- Q8_32 LM head M=2: k_dt_lm_head_q8_1020's loop with two inputs per weight read; same quantization and order. ----
+__global__ void __launch_bounds__(128, 6)
+k_dt_lm_head_q8_m2(
+    const int8_t* __restrict__ Wq, const __half* __restrict__ Ws, const float* __restrict__ X_f32,
+    float* __restrict__ cta_val, int32_t* __restrict__ cta_idx, int V) {
+  __shared__ __align__(16) int32_t s_qx[2][512];
+  __shared__ float   s_xsc[2][64];
+  __shared__ float   s_bv[2][4];
+  __shared__ int32_t s_bi[2][4];
+
+  const int bid  = static_cast<int>(blockIdx.x);
+  const int gdim = static_cast<int>(gridDim.x);
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int base_r = V / gdim;
+  const int rem_r  = V % gdim;
+  const int r0     = bid * base_r + min(bid, rem_r);
+  const int r_end  = r0 + base_r + (bid < rem_r ? 1 : 0);
+
+  {
+    const int sub_id = threadIdx.x >> 3;
+    const int slane  = threadIdx.x & 7;
+    #pragma unroll 1
+    for (int tb = sub_id; tb < 128; tb += 16) {  // 64 blocks of row 0, then 64 of row 1
+      const int t = tb >> 6, b = tb & 63;
+      const float4 v = dt_ldca_f4(reinterpret_cast<const float4*>(X_f32) + tb * 8 + slane);
+      float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+      am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+      am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+      am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+      const float sc  = am * (1.0f / 127.0f);
+      const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+      const uint32_t q0 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.x * inv)))) & 0xFFu;
+      const uint32_t q1 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.y * inv)))) & 0xFFu;
+      const uint32_t q2 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.z * inv)))) & 0xFFu;
+      const uint32_t q3 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.w * inv)))) & 0xFFu;
+      s_qx[t][b * 8 + slane] = static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+      if (slane == 0) s_xsc[t][b] = sc;
+    }
+  }
+  __syncthreads();
+
+  float   best_v[2] = {-FLT_MAX, -FLT_MAX};
+  int32_t best_i[2] = {0x7fffffff, 0x7fffffff};
+  #pragma unroll 1
+  for (int r = r0 + warp; r < r_end; r += 4) {
+    const int4*   wp = reinterpret_cast<const int4*>(Wq) + static_cast<size_t>(r) * 128;
+    const __half* sp = Ws + static_cast<size_t>(r) * 64;
+    const int4 w0 = dt_ldl2pf_i4(wp + lane);
+    const int4 w1 = dt_ldl2pf_i4(wp + 32 + lane);
+    const int4 w2 = dt_ldl2pf_i4(wp + 64 + lane);
+    const int4 w3 = dt_ldl2pf_i4(wp + 96 + lane);
+    const float s0 = __half2float(__ldg(sp + lane));
+    const float s1 = __half2float(__ldg(sp + 32 + lane));
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      const int4* x = reinterpret_cast<const int4*>(s_qx[t]);
+      const int d0 = dt_dp4a_32_coalesced_warp(w0, w1, x[lane], x[32 + lane], lane);
+      const int d1 = dt_dp4a_32_coalesced_warp(w2, w3, x[64 + lane], x[96 + lane], lane);
+      float acc = static_cast<float>(d0) * (s0 * s_xsc[t][lane]);
+      acc = fmaf(static_cast<float>(d1), s1 * s_xsc[t][32 + lane], acc);
+      acc = dt_warp_sum(acc);
+      if (lane == 0 && dt_better(acc, r, best_v[t], best_i[t])) { best_v[t] = acc; best_i[t] = r; }
+    }
+  }
+
+  if (lane == 0) {
+    for (int t = 0; t < 2; ++t) { s_bv[t][warp] = best_v[t]; s_bi[t][warp] = best_i[t]; }
+  }
+  __syncthreads();
+  if (threadIdx.x < 2) {
+    const int t = threadIdx.x;
+    float   fv = s_bv[t][0];
+    int32_t fi = s_bi[t][0];
+    for (int k = 1; k < 4; ++k) {
+      if (dt_better(s_bv[t][k], s_bi[t][k], fv, fi)) { fv = s_bv[t][k]; fi = s_bi[t][k]; }
+    }
+    cta_val[t * gdim + bid] = fv;
+    cta_idx[t * gdim + bid] = fi;
+  }
+}
+
 // ---- 3A: 1020-CTA NVFP4 LM Head [V, 2048] + Fused Argmax (2-Row Interleaved Prefetch!) ----
 template <bool WriteLogits, bool UsePDL>
 __global__ void __launch_bounds__(128, 6)
@@ -7154,6 +7299,31 @@ cudaError_t q4_dense_gemv_nvfp4(
         : dt_launch(k_dt_gemv_nvfp4_mt<8, false>, dim3(ctas), dim3(128), 0, false, stream, w.w, w.ws, w.w_out, x_h, y_out, w.N, w.K, T);
   }
   return cudaErrorInvalidValue;
+}
+
+cudaError_t q4_dense_gemv_q8_m2(const Q4Q8WeightView& w, const int32_t* qx, const float* xsc, float* y_out, cudaStream_t stream) {
+  if (w.N <= 0 || w.K <= 0 || (w.K & 1023) != 0) return cudaErrorInvalidValue;
+  const int ctas = std::min(dt_sm_count() * 6, (w.N + 3) >> 2);
+  k_dt_gemv_q8_m2<<<dim3(ctas), dim3(128), 0, stream>>>(w.wq, w.ws, qx, xsc, y_out, w.N, w.K);
+  return cudaGetLastError();
+}
+
+cudaError_t q4_dense_gemv_bf16_m2(const uint16_t* w, const float* x, float* y_out, int N, int K, cudaStream_t stream) {
+  if (N <= 0 || K <= 0 || (K & 255) != 0) return cudaErrorInvalidValue;
+  k_dt_gemv_bf16_m2<<<dim3((N + 3) >> 2), dim3(128), 0, stream>>>(w, x, y_out, N, K);
+  return cudaGetLastError();
+}
+
+cudaError_t q4_lm_head_argmax_q8_m2(
+    const Q4Q8WeightView& w, const float* x_f32, float* cta_val, int32_t* cta_idx, int32_t* out_tokens, cudaStream_t stream) {
+  if (w.N <= 0 || w.K != 2048) return cudaErrorInvalidValue;
+  const int ctas = std::min(1024, dt_sm_count() * 6);
+  k_dt_lm_head_q8_m2<<<dim3(ctas), dim3(128), 0, stream>>>(w.wq, w.ws, x_f32, cta_val, cta_idx, w.N);
+  for (int t = 0; t < 2; ++t) {
+    k_dt_lm_argmax_stage2<false><<<dim3(1), dim3(256), 0, stream>>>(
+        cta_val + t * ctas, cta_idx + t * ctas, ctas, out_tokens + t, nullptr);
+  }
+  return cudaGetLastError();
 }
 
 cudaError_t q4_dense_gemv_q8(

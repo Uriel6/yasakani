@@ -1649,6 +1649,17 @@ class EngineQwen4 {
       int32_t* out_tokens, int max_out, bool use_graph = true);
   void profile_decode(int iters = 16);
   void profile_verify_m8(int iters = 16);
+  // Benchmark only: teacher-forced verify + commit rounds of exactly W rows (2..8) over seq, where seq[0] is the token at pos_.
+  // Every row is committed. Appends the wall time of each round and returns how many argmax rows differ from seq.
+  int bench_verify_rounds(const std::vector<int32_t>& seq, int W, std::vector<double>& round_ms, bool use_graph = true);
+  // Benchmark only: GPU time per operation of the steps between begin and end (run them without graphs).
+  void bench_profile_begin();
+  std::vector<std::pair<std::string, double>> bench_profile_end();
+  // Let verify rounds of 2..4 rows fill the expert cache (default off; YSKN_Q4_EXPERT_CACHE_VERIFY=1 turns it on at load).
+  void set_expert_cache_verify_fill(bool on);
+  // Experimental, default off: two-row verify rounds use the two-row dense (Q8, BF16) and LM head kernels instead of the eight-row ones.
+  void set_verify_dense_m2(bool on);
+  std::pair<unsigned long long, unsigned long long> expert_cache_stats();  // hits, misses; throws on a failed invariant check
   bool get_logits(std::vector<float>& out);
   bool get_selected_logits(const int32_t* token_ids, int n_tokens, float* out_logits);
   bool get_topk_logits(int k, int32_t* out_ids, float* out_vals);
@@ -1900,6 +1911,8 @@ class EngineQwen4 {
   int pf_block_rows_ = 0;  // rows of d_H_ reserved for blocks; 0 = blocks off
   bool pf_block_host_run_ = false;
   bool pf_half_block_ = false;  // S11: a block failed after changing the state
+  bool xcache_verify_fill_ = false;
+  bool verify_dense_m2_ = false;
   Q4XCache xcache_{};  // experimental VRAM expert cache (YSKN_Q4_EXPERT_CACHE_SLOTS), zero = off
   size_t host_expert_bytes_ = 0;
   // YSKN_Q4_PF_STAGE_HOST=1 (Stage A): one VRAM staging buffer, its own allocation, sized for the largest host

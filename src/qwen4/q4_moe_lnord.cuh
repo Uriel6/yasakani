@@ -208,7 +208,7 @@ struct Q4XCache {
   unsigned long long* stamp = nullptr;  // [S] last use (0 = never); 64-bit: the clock ticks once per cached-layer call and
                                         // must never wrap (a wrapped clock could make a slot used by this call the LRU victim)
   unsigned long long* clock = nullptr;  // [1]
-  int32_t* miss = nullptr;      // [1 + 2*8]: n, then (slot, key)
+  int32_t* miss = nullptr;      // [1 + 2*32]: n, then (slot, key); 32 = 8 ids x 4 rows
   unsigned long long* stats = nullptr;  // [3]: hits, misses, invariant violations (YSKN_Q4_EXPERT_CACHE_CHECK=1)
   int check = 0;                // 1 = verify map/owner/eptr after every resolve (debug, slow)
   const uint4** eptr13 = nullptr;       // [M*256] per-expert w13 pointers (slot or host base)
@@ -223,7 +223,9 @@ struct Q4XCache {
   unsigned long long slot2 = 0;
 };
 
-void launch_q4_xcache_resolve_fill(const Q4XCache& c, int l, const uint32_t* d_eid, cudaStream_t s);
+// T = rows of d_eid ([T, 8]): 1 for plain decode; 2..4 for a short verify round (YSKN_Q4_EXPERT_CACHE_VERIFY=1).
+bool q4_xcache_can_resolve(const Q4XCache& c, int T);
+void launch_q4_xcache_resolve_fill(const Q4XCache& c, int l, const uint32_t* d_eid, cudaStream_t s, int T = 1);
 // Invariants: every slot v with owner[v] = key >= 0 has map[key] == v and eptr13/2[key] pointing at slot v; every key with
 // map[key] == v >= 0 has owner[v] == key; every key with map[key] == -1 has eptr13/2[key] at its host base.
 

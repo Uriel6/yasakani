@@ -6130,12 +6130,14 @@ void launch_q4_moe_lnord_fused9(
 // ============================================================================================================
 // Experimental: VRAM expert cache for host-resident layers (see Q4XCache in q4_moe_lnord.cuh).
 // ============================================================================================================
+// N = 8 router ids per token: 8 for plain decode, 8*T for a verify round of T tokens.
+template <int N>
 __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, const uint32_t* __restrict__ eid) {
-  // One block. Router ids are distinct within a token (top-8 of 256 distinct indices); duplicates are still handled: a
+  // One block. Router ids are distinct within a token (top-8 of 256 distinct indices) but may repeat between tokens: a
   // repeated key reuses the slot resolved for its first occurrence, so a key is published and filled at most once.
-  __shared__ int s_slot[8];
-  __shared__ int s_key[8];
-  __shared__ int s_first[8];
+  __shared__ int s_slot[N];
+  __shared__ int s_key[N];
+  __shared__ int s_first[N];
   __shared__ unsigned long long s_now;
   __shared__ int s_nmiss;
   __shared__ unsigned long long s_rs[256];
@@ -6146,12 +6148,12 @@ __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, co
     s_nmiss = 0;
   }
   __syncthreads();
-  if (tid < 8) {
+  if (tid < N) {
     const int key = l * 256 + static_cast<int>(eid[tid] & 255u);
     s_key[tid] = key;
   }
   __syncthreads();
-  if (tid < 8) {
+  if (tid < N) {
     int first = tid;
     for (int k = 0; k < tid; ++k)
       if (s_key[k] == s_key[tid]) { first = k; break; }
@@ -6161,7 +6163,7 @@ __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, co
     s_slot[tid] = sl;
   }
   __syncthreads();
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < N; ++i) {
     // Uniform (shared). s_slot[i] is only written for i itself, after the reduction barriers, so every thread reads it here
     // before any write. A duplicate key keeps -1 in the loop and takes its first occurrence's slot after the loop.
     if (s_slot[i] >= 0 || s_first[i] != i) continue;
@@ -6184,7 +6186,7 @@ __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, co
       __syncthreads();
     }
     if (tid == 0) {
-      const int v = s_rj[0];  // S >= 16 > 8 slots of this call, so a candidate always exists
+      const int v = s_rj[0];  // S >= 2 * N (checked by the launcher), so a candidate always exists
       const int old = c.owner[v];
       if (old >= 0) {
         c.map[old] = -1;
@@ -6203,13 +6205,13 @@ __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, co
     }
     __syncthreads();
   }
-  if (tid < 8 && s_first[tid] == tid) {  // one publication per distinct key
+  if (tid < N && s_first[tid] == tid) {  // one publication per distinct key
     c.eptr13[s_key[tid]] = c.pool13 + static_cast<size_t>(s_slot[tid]) * c.slot13;
     c.eptr2[s_key[tid]] = c.pool2 + static_cast<size_t>(s_slot[tid]) * c.slot2;
   }
   if (tid == 0) {
     int uniq = 0;
-    for (int k = 0; k < 8; ++k) uniq += (s_first[k] == k);
+    for (int k = 0; k < N; ++k) uniq += (s_first[k] == k);
     c.miss[0] = s_nmiss;
     c.stats[0] += static_cast<unsigned long long>(uniq - s_nmiss);
     c.stats[1] += static_cast<unsigned long long>(s_nmiss);
@@ -6266,8 +6268,18 @@ __global__ void __launch_bounds__(256) k_q4_xcache_fill(Q4XCache c, int l) {
 // programmatic dependent launch) cannot start before the fill has finished. The T=1 w2 kernel reads its pointer table and
 // starts loading codes from the slot before its own dependency wait; it is launched after w13 and the kernel between them,
 // so it relies on this too. Do not add an early trigger to the fill.
-void launch_q4_xcache_resolve_fill(const Q4XCache& c, int l, const uint32_t* d_eid, cudaStream_t s) {
-  k_q4_xcache_resolve<<<1, 256, 0, s>>>(c, l, d_eid);
+bool q4_xcache_can_resolve(const Q4XCache& c, int T) {
+  return (T >= 1 && T <= 4) && c.S >= 16 * T;
+}
+
+void launch_q4_xcache_resolve_fill(const Q4XCache& c, int l, const uint32_t* d_eid, cudaStream_t s, int T) {
+  if (!q4_xcache_can_resolve(c, T)) throw std::runtime_error("launch_q4_xcache_resolve_fill: unsupported row count");
+  switch (T) {
+    case 1: k_q4_xcache_resolve<8><<<1, 256, 0, s>>>(c, l, d_eid); break;
+    case 2: k_q4_xcache_resolve<16><<<1, 256, 0, s>>>(c, l, d_eid); break;
+    case 3: k_q4_xcache_resolve<24><<<1, 256, 0, s>>>(c, l, d_eid); break;
+    default: k_q4_xcache_resolve<32><<<1, 256, 0, s>>>(c, l, d_eid); break;
+  }
   if (c.check) k_q4_xcache_check<<<1, 256, 0, s>>>(c);
   k_q4_xcache_fill<<<112, 256, 0, s>>>(c, l);
 }
