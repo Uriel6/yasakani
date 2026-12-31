@@ -613,9 +613,71 @@ void test_mtp_rows(const std::filesystem::path& dir) {
       }
       require(checked >= static_cast<int>(accepts.size()), "MTP next tokens were not checked");
       require(next == static_cast<int>(all.size()) - 1, "MTP rows do not reach the committed position");
-      // A plain step has no MTP row: the drafter must stop until the next reset.
-      eng.decode_one(tok, false, false);
-      require(!eng.mtp_round(3, 100, false).drafted, "MTP drafted after a gap in its rows");
+      // Plain steps keep their rows too, so the drafter goes on after them, a saved state and a rewind.
+      auto rows_from = [&](size_t first_call, int expected) {
+        for (size_t i = first_call; i < mtp_calls.size(); ++i) {
+          const MtpCall& c = mtp_calls[i];
+          require(c.pos == expected, "MTP row skipped, repeated or out of order after a plain step or a restored state");
+          require(c.next < 0 || c.next == all.at(size_t(c.pos) + 1), "MTP row got the wrong next token after a plain step or a restored state");
+          expected += c.rows;
+        }
+        return expected;
+      };
+      size_t calls = mtp_calls.size();
+      for (int i = 0; i < 3; ++i) {
+        all.push_back(tok);
+        tok = eng.decode_one(tok, false, false);
+      }
+      std::vector<uint8_t> saved(eng.state_bytes());
+      eng.state_save(saved.data(), saved.size());
+      const auto all_saved = all;
+      const int32_t tok_saved = tok;
+      auto round = [&](bool accept) {
+        verify_accepts = accept;
+        const auto r = eng.mtp_round(tok, 100, false);
+        require(r.drafted, "MTP stopped drafting after a plain step or a restored state");
+        all.push_back(tok);
+        if (accept) all.push_back(7);
+        tok = r.tokens[r.n_tokens - 1];
+      };
+      round(true);
+      round(false);
+      require(rows_from(calls, next) == static_cast<int>(all.size()) - 1, "MTP rows do not reach the position after plain steps");
+      all = all_saved;
+      tok = tok_saved;
+      calls = mtp_calls.size();
+      eng.state_restore(saved.data(), saved.size());
+      round(true);
+      round(false);
+      require(rows_from(calls, static_cast<int>(all_saved.size()) - 2) == static_cast<int>(all.size()) - 1, "MTP rows after a restored state");
+      if (prompt >= 512) {
+        eng.reset();
+        tok = eng.prefill(ids);
+        all = ids;
+        round(true);
+        round(false);
+        calls = mtp_calls.size();
+        const int keep = prompt - 3;
+        require(eng.truncate(keep), "truncate failed");
+        all.resize(keep);
+        tok = 42;
+        round(false);
+        require(rows_from(calls, mtp_calls.at(calls).pos) == keep, "MTP rows after a rewind");
+        // 1030 rewinds to the checkpoint at 1024, whose newest row is still pending; the short prompts are read again.
+        require(mtp_calls.at(calls).pos == (prompt == 1030 ? 1023 : 0), "the rewind replayed the MTP layer from the wrong row");
+      }
+      // The server's entry point: stop tokens and the token budget.
+      eng.reset();
+      tok = eng.prefill(ids);
+      verify_accepts = true;
+      int32_t out[2] = {-1, -1};
+      const int32_t stop7 = 7, stop9 = 9;
+      auto sr = eng.decode_speculative_round(tok, 1, &stop7, 1, out, 2, false);
+      require(sr.stopped && sr.n_tokens == 1 && out[0] == 7 && eng.position() == prompt + 1, "MTP went past a stop token");
+      sr = eng.decode_speculative_round(tok, 1, &stop9, 1, out, 2, false);
+      require(sr.stopped && sr.n_tokens == 2 && out[1] == 9 && sr.n_accepted == 1 && eng.position() == prompt + 3, "MTP missed the stop token of the second row");
+      sr = eng.decode_speculative_round(tok, 0, nullptr, 0, out, 2, false);
+      require(!sr.stopped && sr.n_tokens == 1 && sr.n_drafted == 0, "MTP drafted with a draft budget of 0");
       eng.reset();
       eng.prefill(ids);
       require(!eng.mtp_round(3, 1, false).drafted, "MTP exceeded the token budget");

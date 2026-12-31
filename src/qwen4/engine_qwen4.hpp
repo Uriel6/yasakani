@@ -1598,7 +1598,7 @@ struct SpecRoundResult {
 struct Q4MtpRound {
   int n_tokens = 0;
   int32_t tokens[2] = {0, 0};
-  bool drafted = false, accepted = false;
+  bool drafted = false, accepted = false, stopped = false;
   double draft_ms = 0.0, verify_ms = 0.0;
 };
 // Benchmark only: what the reference implementation needs to repeat the drafts.
@@ -1669,7 +1669,9 @@ class EngineQwen4 {
   int bench_verify_rounds(const std::vector<int32_t>& seq, int W, std::vector<double>& round_ms, bool use_graph = true);
   bool has_mtp() const { return mtp_on_; }
   // One greedy round with the MTP drafter: tok is the token at pos_, not yet processed. Emits the trunk's own argmax.
-  Q4MtpRound mtp_round(int32_t tok, int max_tokens, bool use_graph = true);
+  // Follows the sampling settings and the suppressed tokens; a stop token ends the round.
+  Q4MtpRound mtp_round(int32_t tok, int max_tokens, bool use_graph = true, const int32_t* stop_ids = nullptr, int n_stop_ids = 0);
+  bool mtp_ready() const { return mtp_ok_ && mtp_end_ == pos_ && mtp_pending_ > 0 && rope_delta_ == 0; }
   void set_mtp_dump(Q4MtpDump* dump) { mtp_dump_ = dump; }
   // Benchmark only: GPU time per operation of the steps between begin and end (run them without graphs).
   void bench_profile_begin();
@@ -1955,6 +1957,10 @@ class EngineQwen4 {
   void mtp_forward(float* d_H, const int32_t* d_next, int32_t* d_pos, int row_pos, int T, bool full, int gcap, bool prompt);
   void mtp_prompt_rows(const int32_t* ids, int T);
   void mtp_save_rows(int n, int32_t second_token, int end);
+  void mtp_flush_older_row(bool use_graph);
+  void mtp_plain_row(int32_t tok);
+  template <class F> void mtp_run(cudaGraphExec_t& graph, bool& g_sparse, int& g_cap, bool sparse, int gcap, bool use_graph, F&& body);
+  void mtp_set_state(int pending, int32_t first_next);
   Q4XCache xcache_{};  // experimental VRAM expert cache (YSKN_Q4_EXPERT_CACHE_SLOTS), zero = off
   size_t host_expert_bytes_ = 0;
   // YSKN_Q4_PF_STAGE_HOST=1 (Stage A): one VRAM staging buffer, its own allocation, sized for the largest host
