@@ -19,6 +19,8 @@ the original checkpoints of **Qwen3.8-27B**, **Gemma 4 31B**, and **Inkling-2 Mi
 
 ## Qwen4 startup LoRA adapter
 
+**Work in progress: the engine cannot load the converted file yet.** This is the converter for the proposal in [#38](https://github.com/yasakani-dev/yasakani/issues/38). The CUDA kernel in `src/qwen4/q4_lora.cu` is built only into the `test_q4_lora_cuda` target, whose GPU run is still pending.
+
 `qwen4_lora_convert.py` converts a PEFT adapter for Qwen/Qwen4-35B-A3B on CPU using Python and NumPy (no PyTorch or safetensors package required):
 
 ```sh
