@@ -96,6 +96,11 @@ ENV_CATALOG: Dict[str, EnvSpec] = {
         description="Speculative drafter policy (auto, on, off)",
         default="auto",
     ),
+    "YSKN_Q4_EXPERT_CACHE_MAX_SLOTS": EnvSpec(
+        canonical="YSKN_Q4_EXPERT_CACHE_MAX_SLOTS",
+        description="Qwen4 expert cache that can be resized while serving, up to this many slots (experimental, CUDA; 0 = off)",
+        default="0",
+    ),
     "YSKN_VRAM_BUDGET_MIB": EnvSpec(
         canonical="YSKN_VRAM_BUDGET_MIB",
         legacy=("YASAKANI_VRAM_BUDGET_MIB",),

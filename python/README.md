@@ -408,7 +408,8 @@ curl -H "Authorization: Bearer $KEY" -d '{"slots": 2048}' http://127.0.0.1:8000/
 It answers the slots and bytes in VRAM (`{}` only reports them). 409 means that a request is running or that the server uses
 `--parallel`: nothing changed, try again. 507 means that the VRAM is not free: the previous size keeps working. The conversation
 and the generated text do not depend on the size. New slots start empty and generation fills them. The engine leaves no VRAM
-margin of its own: ask for a size that leaves room for the other programs on the card.
+margin of its own: ask for a size that leaves room for the other programs on the card. The endpoint uses the same key as the rest of
+the API: a server without `--api-key` accepts a resize from anyone who can reach its port.
 
 Measured on one RTX 3060 12 GB (PCIe 4.0 x8, desktop on the same card, Linux), 128K context, `--loop 2`, `--draft off`,
 `--host-expert-layers auto`, one run each. The same 4 new conversations per row (5K to 11K prompt tokens, up to 256 generated,

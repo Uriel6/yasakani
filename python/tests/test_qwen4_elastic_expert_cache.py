@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.test_qwen4_pkg import MockQwen4CDll
+from yasakani.env_config import ENV_CATALOG  # noqa: E402
 from yasakani import server
 from yasakani.qwen4_native import (
     KvReservationError,
@@ -53,6 +54,10 @@ def engine(dll) -> Qwen4Engine:
 
 
 class BindingTests(unittest.TestCase):
+    def test_variable_is_in_the_catalog(self) -> None:
+        spec = ENV_CATALOG["YSKN_Q4_EXPERT_CACHE_MAX_SLOTS"]
+        self.assertEqual((spec.canonical, spec.legacy, spec.default), ("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS", (), "0"))
+
     def test_off_by_default(self) -> None:
         dll = ElasticDll()
         with patch.dict(os.environ), engine(dll) as eng:
