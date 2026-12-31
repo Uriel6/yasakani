@@ -557,6 +557,14 @@ class TestSpecSamplingCapabilityAndRouting(unittest.TestCase):
             dll_ok = _MockTempSpecDll(build_info_override=good)
             self.assertTrue(qnat.Qwen4NativeLib(cdll=dll_ok).supports_spec_sampling, good)
 
+    def test_draft_off_keeps_the_native_mtp_drafter(self):
+        # --draft off refuses the DFlash2 file; YSKN_Q4_MTP turns MTP on by itself.
+        lib = qnat.Qwen4NativeLib(cdll=_MockTempSpecDll(spec_sample=True))
+        for loaded, policy in ((qnat.DRAFT_MTP, "on"), (qnat.DRAFT_NONE, "off"), (qnat.DRAFT_DFLASH2, "off")):
+            with qnat.Qwen4Engine("m.yskn", "p.ple4", max_ctx=1024, lib=lib) as eng:
+                eng.draft_mode = loaded  # the native library reports the drafter it loaded
+                self.assertEqual(qrun.Qwen4Runner(eng, _MiniFormatter(), draft_policy="off").draft_policy, policy)
+
     def test_runner_use_spec_switching_and_seeded_repeatability(self):
         fmt = _MiniFormatter()
         prepared = qrun.PreparedQwen4(np.asarray([1, 2, 3, 4], dtype=np.int32), False)

@@ -1692,6 +1692,8 @@ class Qwen4Runner:
 
         # Module-level time lookup so unittest mock.patch on qwen4_runner.time.perf_counter works dynamically.
         clock_fn = lambda: time.perf_counter()
+        if dp == "off" and DRAFT_MODE_NAMES.get(getattr(engine, "draft_mode", 0)) == "mtp":
+            dp = "on"  # --draft chooses the DFlash2 file; YSKN_Q4_MTP alone turns the native MTP drafter on
         self._draft_policy = AdaptiveCostDraftPolicy(
             mode=dp,  # type: ignore[arg-type]
             draft_mode_name=DRAFT_MODE_NAMES.get(getattr(engine, "draft_mode", 0), "DFlash2"),
