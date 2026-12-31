@@ -309,13 +309,23 @@ int main(int argc, char** argv) {
     }
 
     // Greedy decode of the same prompt with and without the MTP drafter (YSKN_Q4_MTP). One MTP_JSON line per arm.
-    // Spec: {"tokens": N, "prompts": [{"name", "prompt_ids", "arms": ["plain", "mtp"]}], "dump_dir": optional}
+    // Spec: {"tokens": N, "prompts": [{"name", "prompt_ids", "arms": ["plain", "mtp"]}], "dump_dir": optional, "hash": optional}
+    // hash: also report a hash of the saved state after the prompt and at the end (is the arithmetic repeatable?).
     if (!bench_mtp_json.empty()) {
       std::ifstream mf(bench_mtp_json);
       const auto spec = nlohmann::json::parse(mf);
       const int count = spec.at("tokens").get<int>();
       if (count < 2) throw std::runtime_error("--bench-mtp: tokens >= 2 required");
       const std::string dump_dir = spec.value("dump_dir", std::string());
+      const bool hashing = spec.value("hash", false);
+      auto state_hash = [&]() -> std::string {
+        if (!hashing) return "";
+        std::vector<uint8_t> blob(eng.state_bytes());
+        const uint64_t n = eng.state_save(blob.data(), blob.size());
+        uint64_t h = 1469598103934665603ull;
+        for (uint64_t i = 0; i < n; ++i) h = (h ^ blob[i]) * 1099511628211ull;
+        return std::to_string(h);
+      };
       for (const auto& p : spec.at("prompts")) {
         const auto ids = p.at("prompt_ids").get<std::vector<int32_t>>();
         for (const auto& mode : p.at("arms").get<std::vector<std::string>>()) {
@@ -329,6 +339,7 @@ int main(int argc, char** argv) {
           const auto tp = std::chrono::steady_clock::now();
           std::vector<int32_t> toks{eng.prefill(ids)};
           const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
+          const std::string hash_prompt = state_hash();
           std::vector<double> round_ms, draft_ms;
           std::vector<int> round_tokens;
           int drafted = 0, accepted = 0;
@@ -349,6 +360,9 @@ int main(int argc, char** argv) {
             toks.insert(toks.end(), r.tokens, r.tokens + r.n_tokens);
           }
           const auto after = eng.expert_cache_stats();
+          const std::string hash_end = state_hash();
+          size_t vram_free = 0, vram_total = 0;
+          if (cudaMemGetInfo(&vram_free, &vram_total) != cudaSuccess) throw std::runtime_error("--bench-mtp: cudaMemGetInfo failed");
           if (dumping) {
             eng.set_mtp_dump(nullptr);
             auto save = [&](const char* name, const void* data, size_t bytes) {
@@ -366,7 +380,8 @@ int main(int argc, char** argv) {
           const nlohmann::json row = {{"prompt", p.at("name")}, {"prompt_tokens", ids.size()}, {"arm", mode},
                                       {"dump", dumping}, {"prefill_ms", prefill_ms}, {"drafted", drafted}, {"accepted", accepted},
                                       {"cache_hits", after.first - before.first}, {"cache_misses", after.second - before.second},
-                                      {"vram_bytes", eng.vram_bytes()}, {"tokens", toks}, {"round_tokens", round_tokens},
+                                      {"vram_bytes", eng.vram_bytes()}, {"vram_free", vram_free}, {"hash_prompt", hash_prompt},
+                                      {"hash_end", hash_end}, {"tokens", toks}, {"round_tokens", round_tokens},
                                       {"round_ms", round_ms}, {"draft_ms", draft_ms}};
           std::printf("MTP_JSON %s\n", row.dump().c_str());
           std::fflush(stdout);
