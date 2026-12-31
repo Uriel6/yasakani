@@ -407,13 +407,15 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
         if (kh == 0 && d == 0) prefill.tags[slot] = pos + 1;
       }
       {
-        const size_t wi = rotg4.win ? (size_t(kh) * rotg4.win + (pos & (rotg4.win - 1))) : 0;
+        // A block longer than the window maps several rows to one slot: only the last one writes it.
+        const bool in_win = rotg4.win && t + rotg4.win >= T;
+        const size_t wi = in_win ? (size_t(kh) * rotg4.win + (pos & (rotg4.win - 1))) : 0;
         rotg4_encode_256(kr,
                          rotg4.kp + (size_t(kh) * max_ctx + pos) * 128,
                          rotg4.ks + (size_t(kh) * max_ctx + pos),
-                         rotg4.win ? rotg4.wkp + wi * 128 : nullptr,
-                         rotg4.win ? rotg4.wks + wi : nullptr);
-        if (rotg4.win && kh == 0 && d == 0) rotg4.wtag[pos & (rotg4.win - 1)] = pos + 1;
+                         in_win ? rotg4.wkp + wi * 128 : nullptr,
+                         in_win ? rotg4.wks + wi : nullptr);
+        if (in_win && kh == 0 && d == 0) rotg4.wtag[pos & (rotg4.win - 1)] = pos + 1;
       }
       if constexpr (UsePDL) q4_pdl_trigger();
     }
@@ -437,12 +439,13 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
         prefill.v[(size_t(vh) * T + slot) * 256 + d] = vbf;
       }
       {
-        const size_t wi = rotg4.win ? (size_t(vh) * rotg4.win + (pos & (rotg4.win - 1))) : 0;
+        const bool in_win = rotg4.win && t + rotg4.win >= T;
+        const size_t wi = in_win ? (size_t(vh) * rotg4.win + (pos & (rotg4.win - 1))) : 0;
         rotg4_encode_256(vr,
                          rotg4.vp + (size_t(vh) * max_ctx + pos) * 128,
                          rotg4.vs + (size_t(vh) * max_ctx + pos),
-                         rotg4.win ? rotg4.wvp + wi * 128 : nullptr,
-                         rotg4.win ? rotg4.wvs + wi : nullptr);
+                         in_win ? rotg4.wvp + wi * 128 : nullptr,
+                         in_win ? rotg4.wvs + wi : nullptr);
       }
       if constexpr (UsePDL) q4_pdl_trigger();
     }

@@ -6,6 +6,8 @@
 #define launch_q4_qsa_restore_all test_launch_q4_qsa_restore_all
 #define launch_q4_qsa_index_select test_launch_q4_qsa_index_select
 #define launch_q4_qsa_attn test_launch_q4_qsa_attn
+#define launch_q4_rotg4_window_reset test_launch_q4_rotg4_window_reset
+#define launch_q4_rotg4_window_fill test_launch_q4_rotg4_window_fill
 #include "../q4_qsa_rotg4.cu"
 
 #include <algorithm>
