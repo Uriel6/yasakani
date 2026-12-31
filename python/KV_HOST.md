@@ -36,6 +36,18 @@ Parity means the same greedy output as A.
 | C all | 10538/1391 | 1749.85 | 1285.91 | 114.63 | 93.38 | yes |
 | D all + host layers auto, cache auto | 11653/276 | 1933.18 | 1371.30 | 118.69 | 97.21 | yes |
 
+The 128K decode of B did not reproduce. A second run on the same card
+(v0.7.8 port, two repetitions, same output as `off` in every variant):
+
+| Variant | Engine VRAM MiB | Prefill 128K | Decode 128K |
+|---|---:|---:|---:|
+| off | 10756 | 2151 | 101.5 |
+| window:64K | 10060 | 2027 | 103.0 |
+| window:32K | 9888 | 1863 | 102.4 |
+
+Both runs predate the split CUDA prefill of #136, which changed the same
+attention code; they have not been repeated on top of it.
+
 ## Acknowledgements
 
 Thanks to [@Albrod](https://github.com/Albrod), who wrote the original q4-kv-host branch (on v0.7.6) that this port is based on.
