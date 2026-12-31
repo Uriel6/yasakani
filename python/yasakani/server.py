@@ -1224,7 +1224,7 @@ def make_handler(state: ApiState):
                 return self._error(err_code, err_msg or "invalid request body", "invalid_request_error", close=True)
             try:
                 body = json.loads(raw_body or b"{}")
-            except (json.JSONDecodeError, UnicodeDecodeError):
+            except ValueError:                               # also a number too long to convert
                 return self._error(400, "the request body is not valid JSON")
             if not isinstance(body, dict) or set(body) - {"slots"}:
                 return self._error(400, "the request body must be {\"slots\": N}")

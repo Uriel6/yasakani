@@ -399,10 +399,11 @@ the slots directly and wins over the option. On closing, the engine prints how m
 (`expert cache stats: hits=... misses=...`).
 
 With `YSKN_Q4_EXPERT_CACHE_MAX_SLOTS=N` (experimental, CUDA, off by default) the cache can change size while the server runs.
-The load backs the slots of `--expert-cache` as before and reserves addresses, not VRAM, for up to `N`. Then, between requests:
+The load backs the slots of `--expert-cache` as before and reserves addresses, not VRAM, for up to `N` (an `N` below the
+loaded slots counts as those slots). Then, between requests:
 
 ```sh
-curl -H "Authorization: Bearer $KEY" -d '{"slots": 2048}' http://127.0.0.1:8000/v1/expert-cache
+curl -H "Authorization: Bearer $KEY" -d '{"slots": 2048}' http://127.0.0.1:8765/v1/expert-cache
 ```
 
 It answers the slots and bytes in VRAM (`{}` only reports them). 409 means that a request is running or that the server uses

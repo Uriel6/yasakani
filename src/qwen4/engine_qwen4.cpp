@@ -1611,6 +1611,7 @@ void EngineQwen4::resize_expert_cache(int slots) {
     // Stamp 0 = never used: the new slots are the first ones decode fills.
     const std::vector<unsigned long long> stamp(size_t(slots - before), 0);
     ck(cudaMemcpy(c.stamp + before, stamp.data(), stamp.size() * sizeof(stamp[0]), cudaMemcpyHostToDevice), "xcache stamp");
+    ck(cudaStreamSynchronize(nullptr), "xcache sync");  // see the shrink below
     return;
   }
   std::vector<int32_t> map(nkeys), owner(size_t(c.S));
@@ -1631,6 +1632,9 @@ void EngineQwen4::resize_expert_cache(int slots) {
   ck(cudaMemcpy(c.map, map.data(), nkeys * sizeof(int32_t), cudaMemcpyHostToDevice), "xcache map");
   ck(cudaMemcpy(c.owner, owner.data(), owner.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "xcache owner");
   ck(cudaMemcpy(c.stamp, stamp.data(), stamp.size() * sizeof(stamp[0]), cudaMemcpyHostToDevice), "xcache stamp");
+  // A copy from pageable memory may return before it ends, and the engine streams do not wait for the default one:
+  // no kernel may read an old pointer once the slots are unmapped.
+  ck(cudaStreamSynchronize(nullptr), "xcache sync");
   xc_pools_->resize(slots);
 #endif
 }
