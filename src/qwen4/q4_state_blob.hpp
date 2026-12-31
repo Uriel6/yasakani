@@ -18,6 +18,7 @@
 //   v2 blobs are refused too (no loop settings).  With T = 1 the v3 payload is the v2 one, byte for byte.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -34,7 +35,7 @@
 
 namespace yskn_q4 {
 
-constexpr uint32_t kQ4StateVersion = 3;
+constexpr uint32_t kQ4StateVersion = 4;
 constexpr int32_t kQ4LoopMaxPasses = 8;
 
 // pos counts committed tokens. A valid row is either in the logits buffer or
@@ -73,6 +74,7 @@ struct Q4StateConfig {
   int32_t loop_core_start = 0, loop_core_end = 0;  // the repeated layers [start, end)
   int32_t loop_think_only = 0;
   int32_t loop_omega_bits = 0;  // the bits of the LoopCD omega (float); it can change after the load
+  int32_t has_mtp = 0;          // v4: the native MTP layer is loaded (its KV, indexer and newest two trunk rows are saved)
   uint64_t steer_hash = 0;      // 64-bit FNV-1a over active steer specs/tensors (0 when no steer is active)
 };
 
@@ -95,9 +97,13 @@ struct Q4StateHeader {
   uint32_t host_bytes;    // v2: bytes of the host section (the last ones of the blob)
   int32_t loop_passes, loop_core_start, loop_core_end, loop_think_only, loop_omega_bits;  // v3: Q4StateConfig
   int32_t logits_unavailable;  // 0 = logits at pos (including earlier v3 blobs), 1 = no logits at pos
+  int32_t has_mtp;        // v4: Q4StateConfig::has_mtp
+  int32_t mtp_pending;    // v4: committed rows the MTP layer has not run yet (1..2), 0 = its state is not usable
+  int32_t mtp_first_next; // v4: token after the older of two pending rows
+  int32_t reserved2;
 };
 #pragma pack(pop)
-static_assert(sizeof(Q4StateHeader) == 136, "Q4StateHeader layout");
+static_assert(sizeof(Q4StateHeader) == 152, "Q4StateHeader layout");
 static_assert(offsetof(Q4StateHeader, steer_hash) == 96, "Q4StateHeader steer_hash offset");
 
 // ---- Deterministic 64-bit FNV-1a helpers (`steer_hash` & checkpoint prefix hash) ------------------------------------------
@@ -232,6 +238,7 @@ constexpr uint64_t kQ4SinkBytes = 2ull * 16 * 256 * 2;        // per QSA layer, 
 constexpr uint64_t kQ4RingBytes = 2ull * 512 * 256 * 2;       // per QSA layer, K or V (2 KV heads x 512 slots x 256 bf16)
 constexpr uint64_t kQ4RtagBytes = 512ull * 4;
 constexpr uint64_t kQ4TailBytes = 128ull * 4 + 4 + 4;         // idx_tail_k + pos0 + len
+constexpr uint64_t kQ4MtpRowBytes = 2ull * 8192 * 4;          // the newest two trunk states
 constexpr uint64_t kQ4DraftRingBytes = 2ull * 2048 * 128 * 2; // per drafter layer, K or V
 
 // bytes of one QSA layer at position pos
@@ -246,6 +253,7 @@ inline uint64_t q4_state_payload_bytes(const Q4StateConfig& c, int32_t pos) {
   uint64_t n = uint64_t(c.n_gdn) * (kQ4GdnSBytes + kQ4GdnConvBytes) + (c.has_ple_conv ? kQ4PleConvBytes : 0) + 2 * 4;
   n += uint64_t(c.n_qsa) * q4_state_qsa_layer_bytes(c, P);
   if (c.has_draft) n += 5ull * 2 * kQ4DraftRingBytes;
+  if (c.has_mtp) n += q4_state_qsa_layer_bytes(c, P) + kQ4MtpRowBytes;
   if (c.loop_passes > 1) n += 4;  // the <think> flag
   return n + uint64_t(c.V) * 4;
 }
@@ -285,6 +293,8 @@ struct Q4CheckpointSlotMeta {
   int32_t  loop_passes     = 1;
   int32_t  loop_omega_bits = 0;
   uint64_t prefix_hash     = 0;
+  int32_t  mtp_pending     = 0;  // as in Q4StateHeader
+  int32_t  mtp_first_next  = 0;
 };
 
 // Pick the valid checkpoint slot with the largest `slot.pos <= new_pos` whose configuration
@@ -333,7 +343,8 @@ inline uint64_t q4_state_host_offset(const Q4StateHeader& h) { return h.total_by
 
 inline Q4StateHeader q4_state_make_header(const Q4StateConfig& c, uint64_t instance_id, int32_t pos, int32_t rope_delta,
                                           int32_t draft_kv_pos, int32_t ple_ctx2_0, int32_t ple_ctx2_1, uint32_t crc_payload,
-                                          bool logits_valid = true) {
+                                          bool logits_valid = true, int32_t mtp_pending = 0,
+                                          int32_t mtp_first_next = 0) {
   Q4StateHeader h;
   std::memset(&h, 0, sizeof h);
   std::memcpy(h.magic, "YQ4S", 4);
@@ -353,6 +364,7 @@ inline Q4StateHeader q4_state_make_header(const Q4StateConfig& c, uint64_t insta
   h.crc_payload = crc_payload;
   h.steer_hash = c.steer_hash;
   h.logits_unavailable = !logits_valid;
+  h.has_mtp = c.has_mtp; h.mtp_pending = mtp_pending; h.mtp_first_next = mtp_first_next;
   h.crc_header = 0;
   h.crc_header = q4_crc32c(0, &h, sizeof h);
   return h;
@@ -381,7 +393,7 @@ inline bool q4_state_check(const void* blob, uint64_t n, const Q4StateConfig& c,
       h.kv_rotg4 != c.kv_rotg4 || h.ple_mode != c.ple_mode || h.has_ple_conv != c.has_ple_conv ||
       h.has_draft != c.has_draft || h.tap_mode != c.tap_mode || h.hybrid_on != c.hybrid_on ||
       h.loop_passes != c.loop_passes || h.loop_core_start != c.loop_core_start || h.loop_core_end != c.loop_core_end ||
-      h.loop_think_only != c.loop_think_only)
+      h.loop_think_only != c.loop_think_only || h.has_mtp != c.has_mtp)
     return no("saved with other engine settings");
   if (h.loop_passes < 1 || h.loop_passes > kQ4LoopMaxPasses) return no("bad saved loop passes");
   if (h.loop_passes == 1 ? (h.loop_core_start != 0 || h.loop_core_end != 0 || h.loop_think_only != 0 || h.loop_omega_bits != 0)
@@ -395,6 +407,8 @@ inline bool q4_state_check(const void* blob, uint64_t n, const Q4StateConfig& c,
   if (h.draft_kv_pos < 0 || h.draft_kv_pos > h.pos) return no("bad saved drafter position");
   if (h.ple_ctx2_0 < 0 || h.ple_ctx2_0 >= c.V || h.ple_ctx2_1 < 0 || h.ple_ctx2_1 >= c.V) return no("bad saved PLE context");
   if (h.logits_unavailable != 0 && h.logits_unavailable != 1) return no("bad saved logits validity");
+  if (h.mtp_pending < 0 || h.mtp_pending > (h.has_mtp ? std::min(2, h.pos) : 0) || h.mtp_first_next < 0 || h.mtp_first_next >= c.V)
+    return no("bad saved MTP rows");
   if (h.host_bytes != q4_state_host_bytes(c, h.pos)) return no("bad saved state host section size");
   const uint64_t need = q4_state_blob_bytes(c, h.pos);
   if (h.total_bytes != need || n != need)

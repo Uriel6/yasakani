@@ -4382,6 +4382,8 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
   reserve_kv(pos_ + 1);
   maybe_capture_rolling_checkpoint();
   frontier_logits_.invalidate();
+  const bool keep_mtp = mtp_ready();
+  if (keep_mtp) mtp_flush_older_row(use_graph && graph_allowed_);
   const bool sparse_now = q4_qsa_is_sparse(pos_);
   const int cur_groups = (pos_ + 1) / 4;
   const int max_groups_alloc = (max_ctx_ + 3) / 4;
@@ -4412,6 +4414,7 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
   if (dflash_ && update_draft) {
     dflash_->commit_kv(1, pos_, eff_graph);
   }
+  if (keep_mtp) mtp_plain_row(tok_id);
   ple_ctx2_h_[0] = ple_ctx2_h_[1];
   ple_ctx2_h_[1] = tok_id;
   hybrid_.append_token(tok_id);
@@ -4442,6 +4445,16 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     }
     return false;
   };
+
+  if (mtp_ready() && max_draft > 0 && max_out > 1 && out_tokens && pos_ + 8 <= kv_limit_) {
+    const Q4MtpRound r = mtp_round(frontier_tok, 2, use_graph, stop_ids, n_stop_ids);
+    std::copy(r.tokens, r.tokens + r.n_tokens, out_tokens);
+    res.n_tokens = r.n_tokens;
+    res.n_drafted = 1;
+    res.n_accepted = r.accepted ? 1 : 0;
+    res.stopped = r.stopped;
+    return res;
+  }
 
   const bool eff_graph = use_graph && graph_allowed_;
   if (!dflash_ || max_draft <= 0 || max_out <= 1 || pos_ + 8 > kv_limit_) {
@@ -5997,12 +6010,60 @@ void EngineQwen4::mtp_prompt_rows(const int32_t* ids, int T) {
   mtp_end_ = pos_ + T;
 }
 
-Q4MtpRound EngineQwen4::mtp_round(int32_t tok, int max_tokens, bool use_graph) {
+// Runs `body` directly, or through a graph that is captured again when the attention mode or the group cap changed.
+template <class F>
+void EngineQwen4::mtp_run(cudaGraphExec_t& graph, bool& g_sparse, int& g_cap, bool sparse, int gcap, bool use_graph, F&& body) {
+  if (!use_graph) {
+    body();
+    ck(cudaGetLastError(), "mtp kernels");
+    return;
+  }
+  if (!graph || g_sparse != sparse || gcap > g_cap) {
+    if (graph) { cudaGraphExecDestroy(graph); graph = nullptr; }
+    Q4GraphCaptureGuard cg(st_);
+    cg.begin(cudaStreamCaptureModeRelaxed, "mtp beginCapture");
+    body();
+    cg.end_and_instantiate(&graph, "mtp endCapture", "mtp graphInstantiate");
+    g_sparse = sparse;
+    g_cap = gcap;
+  }
+  ck(cudaGraphLaunch(graph, st_), "mtp graphLaunch");
+}
+
+// With two pending rows, writes the KV of the older one. Overwrites d_x_: run it before the trunk's pass.
+void EngineQwen4::mtp_flush_older_row(bool use_graph) {
+  if (mtp_pending_ != 2) return;
+  Q4DFlash2::set_two_ints_async(d_mtp_ids_, mtp_first_next_, d_mtp_pos0_, pos_ - 2, st_);
+  bool sparse = false;  // the pass ends before anything that depends on them
+  int cap = 0;
+  mtp_run(mtp_kv_graph_, sparse, cap, false, 0, use_graph,
+          [&] { mtp_forward(d_mtp_H_, d_mtp_ids_, d_mtp_pos0_, pos_ - 2, 1, false, 0, false); });
+  mtp_pending_ = 1;
+}
+
+// After a plain step over `tok` at pos_: its row joins the pending ones, so that the drafter can go on later.
+void EngineQwen4::mtp_plain_row(int32_t tok) {
+  ck(cudaMemcpyAsync(d_mtp_H_, d_mtp_H_ + 8192, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, st_), "mtp keep row");
+  ck(cudaMemcpyAsync(d_mtp_H_ + 8192, d_H_, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, st_), "mtp plain row");
+  mtp_pending_ = 2;
+  mtp_first_next_ = tok;
+  mtp_end_ = pos_ + 1;
+}
+
+// After a saved state or a checkpoint was written back at pos_. No pending rows = it was saved without a usable layer.
+void EngineQwen4::mtp_set_state(int pending, int32_t first_next) {
+  mtp_ok_ = mtp_on_ && pending > 0;
+  mtp_pending_ = mtp_ok_ ? pending : 0;
+  mtp_first_next_ = first_next;
+  mtp_end_ = pos_;
+}
+
+Q4MtpRound EngineQwen4::mtp_round(int32_t tok, int max_tokens, bool use_graph, const int32_t* stop_ids, int n_stop_ids) {
   if (!mtp_on_) throw std::runtime_error("mtp_round needs YSKN_Q4_MTP");
   require_whole_state();
   Q4MtpRound out;
   auto t0 = std::chrono::steady_clock::now();
-  if (!mtp_ok_ || mtp_end_ != pos_ || mtp_pending_ == 0 || max_tokens < 2 || pos_ + 8 > kv_limit_) {
+  if (!mtp_ready() || max_tokens < 2 || pos_ + 8 > kv_limit_) {
     out.tokens[0] = decode_one(tok, use_graph, false);
     out.n_tokens = 1;
     out.verify_ms = ms_since(t0);
@@ -6014,35 +6075,11 @@ Q4MtpRound EngineQwen4::mtp_round(int32_t tok, int max_tokens, bool use_graph) {
   maybe_capture_rolling_checkpoint();
   frontier_logits_.invalidate();
   const int pos0 = pos_;
-  // Runs `body` directly, or through a graph that is captured again when the attention mode or the group cap changed.
-  auto run = [&](cudaGraphExec_t& graph, bool& g_sparse, int& g_cap, bool sparse, int gcap, auto&& body) {
-    if (!use_graph) {
-      body();
-      ck(cudaGetLastError(), "mtp kernels");
-      return;
-    }
-    if (!graph || g_sparse != sparse || gcap > g_cap) {
-      if (graph) { cudaGraphExecDestroy(graph); graph = nullptr; }
-      Q4GraphCaptureGuard cg(st_);
-      cg.begin(cudaStreamCaptureModeRelaxed, "mtp beginCapture");
-      body();
-      cg.end_and_instantiate(&graph, "mtp endCapture", "mtp graphInstantiate");
-      g_sparse = sparse;
-      g_cap = gcap;
-    }
-    ck(cudaGraphLaunch(graph, st_), "mtp graphLaunch");
-  };
-
   // 1. Rows without a layer row: the older one only writes its KV, the newest one gives the draft.
-  if (mtp_pending_ == 2) {
-    Q4DFlash2::set_two_ints_async(d_mtp_ids_, mtp_first_next_, d_mtp_pos0_, pos0 - 2, st_);
-    bool sparse = false;  // the pass ends before anything that depends on them
-    int cap = 0;
-    run(mtp_kv_graph_, sparse, cap, false, 0, [&] { mtp_forward(d_mtp_H_, d_mtp_ids_, d_mtp_pos0_, pos0 - 2, 1, false, 0, false); });
-  }
+  mtp_flush_older_row(use_graph);
   Q4DFlash2::set_two_ints_async(d_mtp_ids_ + 1, tok, d_mtp_pos0_ + 1, pos0 - 1, st_);
   const int full_cap = mtp_group_cap(max_ctx_, pos0);
-  run(mtp_full_graph_, mtp_full_sparse_, mtp_full_gcap_, q4_qsa_is_sparse(pos0 - 1), full_cap, [&] {
+  mtp_run(mtp_full_graph_, mtp_full_sparse_, mtp_full_gcap_, q4_qsa_is_sparse(pos0 - 1), full_cap, use_graph, [&] {
     mtp_forward(d_mtp_H_ + 8192, d_mtp_ids_ + 1, d_mtp_pos0_ + 1, pos0 - 1, 1, true, full_cap, false);
   });
   ck(cudaMemcpyAsync(h_ver_pin_, d_mtp_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "mtp draft d2h");
@@ -6056,22 +6093,53 @@ Q4MtpRound EngineQwen4::mtp_round(int32_t tok, int max_tokens, bool use_graph) {
   if (draft < 0 || draft >= V_) throw std::runtime_error("mtp_round: draft token out of range");
   out.draft_ms = ms_since(t0);
 
-  // 2. The trunk verifies [tok, draft]. Only its own argmax is ever emitted.
+  // 2. The trunk verifies [tok, draft]. Every emitted token is the trunk's own argmax or sample.
   t0 = std::chrono::steady_clock::now();
   const int32_t ids8[8] = {tok, draft, draft, draft, draft, draft, draft, draft};
   Q4DFlash2::set_verify_ids8_pos_async(d_ids_, ids8, d_pos0_, pos0, st_);
   if (ple_is_mmap_) stage_ple_mmap_async(ids8, 2);
   const int ver_cap = mtp_group_cap(max_ctx_, pos0 + 2);
-  run(mtp_verify_graph_, mtp_verify_sparse_, mtp_verify_gcap_, q4_qsa_is_sparse(pos0 + 1), ver_cap,
+  mtp_run(mtp_verify_graph_, mtp_verify_sparse_, mtp_verify_gcap_, q4_qsa_is_sparse(pos0 + 1), ver_cap, use_graph,
       [&] { forward_tokens(2, true, nullptr, ver_cap, /*verify_m8=*/true); });
   ck(cudaMemcpyAsync(h_ver_pin_ + kVerMaxT, d_ver_toks_out_, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "mtp verify d2h");
   ck(cudaStreamSynchronize(st_), "mtp verify sync");
   ple_stage_busy_ = false;
   out.drafted = true;
-  out.tokens[0] = h_ver_pin_[kVerMaxT];
-  out.tokens[1] = h_ver_pin_[kVerMaxT + 1];
-  out.accepted = out.tokens[0] == draft;
-  out.n_tokens = out.accepted ? 2 : 1;
+  auto masked = [&](int32_t t) {
+    return suppress_active_ && int(suppress_mask_.size()) >= V_ && (t < 0 || t >= V_ || suppress_mask_[size_t(t)]);
+  };
+  auto is_stop = [&](int32_t t) { return std::find(stop_ids, stop_ids + n_stop_ids, t) != stop_ids + n_stop_ids; };
+  if (!samp_cfg_.stochastic()) {
+    auto pick = [&](int slot) {
+      const int32_t t = h_ver_pin_[kVerMaxT + slot];
+      if (!masked(t)) return t;
+      ensure_spec_sampling_host_buf();
+      compute_slot_logits_to_host(slot, h_spec_logits_);
+      return argmax_unmasked_host(h_spec_logits_);
+    };
+    out.tokens[0] = pick(0);
+    out.accepted = out.tokens[0] == draft;
+    out.stopped = is_stop(out.tokens[0]);
+    if (out.accepted && !out.stopped) out.tokens[1] = pick(1);
+  } else {
+    ensure_spec_sampling_host_buf();
+    compute_slot_logits_to_host(0, h_spec_logits_);
+    Q4SpecAcceptResult first = q4_speculative_verify_slot(h_spec_logits_, V_, draft, samp_cfg_, rng_, spec_dist_scratch_);
+    if (masked(first.token)) {
+      first.token = argmax_unmasked_host(h_spec_logits_);
+      first.accepted = first.token == draft;
+    }
+    out.tokens[0] = first.token;
+    out.accepted = first.accepted;
+    out.stopped = is_stop(first.token);
+    if (out.accepted && !out.stopped) {
+      compute_slot_logits_to_host(1, h_spec_logits_);
+      out.tokens[1] = q4_sample_from_logits(h_spec_logits_, V_, samp_cfg_, rng_, spec_dist_scratch_);
+      if (masked(out.tokens[1])) out.tokens[1] = argmax_unmasked_host(h_spec_logits_);
+    }
+  }
+  out.n_tokens = out.accepted && !out.stopped ? 2 : 1;  // the last emitted token is not committed
+  if (out.n_tokens == 2) out.stopped = is_stop(out.tokens[1]);
   if (mtp_dump_) {
     const size_t at = mtp_dump_->H.size();
     mtp_dump_->H.resize(at + size_t(out.n_tokens) * 8192);
@@ -6607,6 +6675,7 @@ Q4StateConfig EngineQwen4::state_config() const {
     c.loop_think_only = loop_.cfg.cd_think_only ? 1 : 0;
     std::memcpy(&c.loop_omega_bits, &loop_.cfg.cd_omega, sizeof(float));
   }
+  c.has_mtp = mtp_on_ ? 1 : 0;
   c.steer_hash = steer_.steer_hash();
   return c;
 }
@@ -6662,6 +6731,11 @@ void EngineQwen4::state_segments(bool logits_valid, F&& f) const {
       f(dflash_->ring_v(l), Q4DFlash2::kRingBytes);
     }
   }
+  if (mtp_on_) {
+    const Q4LayerWeights& m = mtp_layer_;
+    qsa(m.rotg4, m.k_bf16, m.v_bf16, m.idx_kp_fp8, m.idx_kp_sc, m.idx_tail_k, m.idx_tail_pos0, m.idx_tail_len);
+    f(d_mtp_H_, kQ4MtpRowBytes);
+  }
   if (loop_.on) f(loop_.d_think_state, sizeof(int32_t));  // the committed <think> flag (k_q4_loop_think_commit)
   f(logits_valid ? d_logits_ : nullptr, size_t(V_) * sizeof(float));
 }
@@ -6709,7 +6783,8 @@ uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
   const uint32_t crc = q4_crc32c(0, base + sizeof(Q4StateHeader), size_t(need - sizeof(Q4StateHeader)));
   const int32_t dkv = dflash_ ? dflash_->kv_pos() : 0;
   const Q4StateHeader hd = q4_state_make_header(
-      cfg, instance_id_, pos_, rope_delta_, dkv, ple_ctx2_h_[0], ple_ctx2_h_[1], crc, logits_valid);
+      cfg, instance_id_, pos_, rope_delta_, dkv, ple_ctx2_h_[0], ple_ctx2_h_[1], crc, logits_valid,
+      mtp_ready() ? mtp_pending_ : 0, mtp_ready() ? mtp_first_next_ : 0);
   std::memcpy(base, &hd, sizeof hd);
   return need;
 }
@@ -6731,7 +6806,6 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   ple_stage_busy_ = false;
   const int32_t old_pos = pos_;
   frontier_logits_.invalidate();
-  mtp_ok_ = false;  // the saved state has no MTP rows
   pos_ = hd.pos;  // the segment sizes follow the saved position
   const uint8_t* r = static_cast<const uint8_t*>(host) + sizeof(Q4StateHeader);
   cudaError_t ce = cudaSuccess;
@@ -6750,6 +6824,7 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
     throw std::runtime_error("state_restore: internal size mismatch (engine reset)");
   }
   rope_delta_ = 0;
+  mtp_set_state(hd.mtp_pending, hd.mtp_first_next);
   ple_ctx2_h_[0] = hd.ple_ctx2_0;
   ple_ctx2_h_[1] = hd.ple_ctx2_1;
   if (dflash_) dflash_->set_kv_pos(hd.draft_kv_pos);
@@ -6806,6 +6881,10 @@ void EngineQwen4::ckpt_segments(F&& f) const {
       f(dflash_->ring_k(l), Q4DFlash2::kRingBytes);
       f(dflash_->ring_v(l), Q4DFlash2::kRingBytes);
     }
+  }
+  if (mtp_on_) {
+    qsa_non_kv(mtp_layer_.rotg4, mtp_layer_.idx_tail_k, mtp_layer_.idx_tail_pos0, mtp_layer_.idx_tail_len);
+    f(d_mtp_H_, kQ4MtpRowBytes);
   }
   if (loop_.on) f(loop_.d_think_state, sizeof(int32_t));
 }
@@ -6961,6 +7040,8 @@ bool EngineQwen4::capture_checkpoint_to_slot(int slot_idx) noexcept {
     slot.meta.loop_passes = cfg.loop_passes;
     slot.meta.loop_omega_bits = cfg.loop_omega_bits;
     slot.meta.prefix_hash = ph;
+    slot.meta.mtp_pending = mtp_ready() ? mtp_pending_ : 0;
+    slot.meta.mtp_first_next = mtp_ready() ? mtp_first_next_ : 0;
     return true;
   } catch (...) {
     slot.meta.valid = false;
@@ -7097,8 +7178,8 @@ bool EngineQwen4::truncate(int32_t new_pos) {
     throw std::runtime_error("truncate: internal checkpoint size mismatch (engine reset)");
   }
 
-  mtp_ok_ = false;  // the checkpoint has no MTP rows
   pos_ = slot_pos;
+  mtp_set_state(slot.meta.mtp_pending, slot.meta.mtp_first_next);
   rope_delta_ = 0;
   ple_ctx2_h_[0] = slot.meta.ple_ctx2_0;
   ple_ctx2_h_[1] = slot.meta.ple_ctx2_1;

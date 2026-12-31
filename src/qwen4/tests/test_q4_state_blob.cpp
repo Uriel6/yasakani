@@ -49,6 +49,7 @@ static uint64_t by_hand(const Q4StateConfig& c, uint64_t P) {
   q += (P / 4) * (128 + 4) + 128 * 4 + 4 + 4;                                                // indexer + tail
   n += uint64_t(c.n_qsa) * q;
   if (c.has_draft) n += 5 * 2 * (2 * 2048 * 128 * 2);                                        // DFlash2 rings
+  if (c.has_mtp) n += q + 2 * 8192 * 4;                                                      // MTP layer + its two trunk rows
   if (c.loop_passes > 1) n += 4;                                                             // <think> flag
   n += uint64_t(c.V) * 4;                                                                    // logits
   return n;
@@ -127,7 +128,7 @@ int main() {
     }
   }
   // ---- header: fixed layout, magic bytes on disk ----
-  CHECK(sizeof(Q4StateHeader) == 136);
+  CHECK(sizeof(Q4StateHeader) == 152);
   {
     auto b = make_blob(cfg_p2(), 42, 1024);
     CHECK(std::memcmp(b.data(), "YQ4S", 4) == 0);
@@ -137,7 +138,7 @@ int main() {
     CHECK(why.empty());
     CHECK(h.pos == 1024 && h.draft_kv_pos == 1024 && h.ple_ctx2_0 == 248044 && h.ple_ctx2_1 == 1234);
     CHECK(h.total_bytes == b.size() && h.header_bytes == sizeof(Q4StateHeader));
-    CHECK(h.version == 3 && kQ4StateVersion == 3);
+    CHECK(h.version == 4 && kQ4StateVersion == 4);
     CHECK(h.loop_passes == 1 && h.loop_core_start == 0 && h.loop_core_end == 0 && h.loop_think_only == 0 &&
           h.loop_omega_bits == 0 && h.logits_unavailable == 0);
     CHECK(h.host_bytes == 744 + 4 * 1024);
@@ -157,7 +158,7 @@ int main() {
       CHECK(q4_state_blob_bytes(cfg_p2(true, true, hy), P) ==
             sizeof(Q4StateHeader) + by_hand(cfg_p2(true, true, hy), P) + host_by_hand(cfg_p2(true, true, hy), P));
     }
-  CHECK(q4_state_blob_bytes(cfg_p2(), 32768) == 136ull + 277548120ull + 744ull + 4ull * 32768);
+  CHECK(q4_state_blob_bytes(cfg_p2(), 32768) == 152ull + 277548120ull + 744ull + 4ull * 32768);
   // ---- v3, Looped-Qwen4: the extra-pass slots (12 GDN + 4 QSA per extra pass, core [12,28)) and the <think> flag ----
   for (int T : {2, 3, 8})
     for (bool rot : {true, false})
@@ -176,6 +177,27 @@ int main() {
     Q4StateConfig big = cfg_loop(8); big.max_ctx = 1048576;
     CHECK(q4_state_payload_bytes(big, 1048576) == by_hand(big, 1048576));
     CHECK(q4_state_payload_bytes(big, 1048576) > (1ull << 32));
+  }
+  // ---- v4, native MTP: one more QSA layer and two trunk rows ----
+  {
+    Q4StateConfig m = cfg_p2(true, false);
+    m.has_mtp = 1;
+    for (int P : {1, 3, 1024, 4099, 32768}) CHECK(q4_state_payload_bytes(m, P) == by_hand(m, P));
+    const auto good = make_blob(m, 42, 1024);
+    CHECK(refused(good, cfg_p2(true, false), 42, "saved with an MTP layer, read without"));
+    CHECK(refused(make_blob(cfg_p2(true, false), 42, 1024), m, 42, "saved without an MTP layer, read with"));
+    auto rows = [&](int pending, int first_next) {
+      auto x = good; Q4StateHeader h; std::memcpy(&h, x.data(), sizeof h);
+      h.mtp_pending = pending; h.mtp_first_next = first_next;
+      h.crc_header = 0; h.crc_header = q4_crc32c(0, &h, sizeof h);
+      std::memcpy(x.data(), &h, sizeof h); return x; };
+    Q4StateHeader h{};
+    std::string why;
+    const auto two = rows(2, 77);
+    CHECK(q4_state_check(two.data(), two.size(), m, 42, &h, &why) && h.mtp_pending == 2 && h.mtp_first_next == 77);
+    CHECK(refused(rows(3, 0), m, 42, "three pending rows"));
+    CHECK(refused(rows(-1, 0), m, 42, "negative pending rows"));
+    CHECK(refused(rows(1, 248320), m, 42, "pending token out of the vocabulary"));
   }
   // ---- refusals: every one before anything is written ----
   {
