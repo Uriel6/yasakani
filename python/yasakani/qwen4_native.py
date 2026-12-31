@@ -939,6 +939,7 @@ class Qwen4Engine:
         self._suppress_ids: Tuple[int, ...] = ()
         self._suppress_set: frozenset[int] = frozenset()
         self._suppress_arr: Optional[np.ndarray] = None
+        self._steer_specs: Tuple[str, ...] = ()
         self._cached_steer_count: int = 0
         self._cached_cast_stats: Tuple[int, int] = (0, 0)
         self.dynamic_kv = os.environ.get("YSKN_Q4_DYNAMIC_KV") == "1"
@@ -1543,16 +1544,52 @@ class Qwen4Engine:
             self._check(rc, "yskn_q4_steer_reset_stats")
             self._cached_cast_stats = (0, 0)
 
+    def _need_steer(self, entry: str) -> None:
+        if not self.supports_steer:
+            raise Qwen4Error("loaded yskn_qwen4 library does not export steering APIs (%s)" % entry)
+
+    def _steer_changed_locked(self, specs: Tuple[str, ...]) -> None:
+        """The engine now runs with ``specs``: forget the conversation in it and name the saved ones that fit."""
+        self._steer_specs = specs
+        self._cached_steer_count = max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
+        self._reset_locked()
+        self._select_conv_cache_locked()
+
+    def _select_conv_cache_locked(self) -> None:
+        select = getattr(getattr(self, "_conv_cache", None), "select", None)
+        if callable(select):
+            select(self._steer_key(self._steer_specs))
+
+    @staticmethod
+    def _steer_key(specs: Sequence[str]) -> str:
+        return "\n".join(specs)
+
+    def _clear_steer_locked(self) -> None:
+        self._check(int(self._f["yskn_q4_clear_steer"](self._handle)), "yskn_q4_clear_steer")
+        self._cached_cast_stats = (0, 0)
+        self._steer_changed_locked(())
+
+    def _add_steer_locked(self, spec: str) -> None:
+        if not spec:
+            raise ValueError("add_steer requires a non-empty steering spec")
+        self._check(int(self._f["yskn_q4_add_steer"](self._handle, str(spec).encode("utf-8"))), "yskn_q4_add_steer")
+        self._steer_changed_locked(self._steer_specs + (str(spec),))
+
+    def _replace_steer_locked(self, specs: Sequence[str]) -> None:
+        """Run with exactly ``specs``; with none when one of them does not load."""
+        self._clear_steer_locked()
+        try:
+            for spec in specs:
+                self._add_steer_locked(spec)
+        except Exception:
+            self._clear_steer_locked()
+            raise
+
     def clear_steer(self) -> None:
         with self._lock:
             self._need_open()
-            if not self.supports_steer:
-                raise Qwen4Error("loaded yskn_qwen4 library does not export steering APIs (yskn_q4_clear_steer)")
-            rc = int(self._f["yskn_q4_clear_steer"](self._handle))
-            self._check(rc, "yskn_q4_clear_steer")
-            self._cached_steer_count = 0
-            self._cached_cast_stats = (0, 0)
-            self._reset_locked()
+            self._need_steer("yskn_q4_clear_steer")
+            self._clear_steer_locked()
             self._invalidate_conv_cache_locked()
 
     def add_steer(self, spec: str) -> int:
@@ -1560,15 +1597,10 @@ class Qwen4Engine:
             raise ValueError("add_steer requires a non-empty steering spec")
         with self._lock:
             self._need_open()
-            if not self.supports_steer:
-                raise Qwen4Error("loaded yskn_qwen4 library does not export steering APIs (yskn_q4_add_steer)")
-            rc = int(self._f["yskn_q4_add_steer"](self._handle, str(spec).encode("utf-8")))
-            self._check(rc, "yskn_q4_add_steer")
-            self._reset_locked()
+            self._need_steer("yskn_q4_add_steer")
+            self._add_steer_locked(spec)
             self._invalidate_conv_cache_locked()
-            cnt = max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
-            self._cached_steer_count = cnt
-            return cnt
+            return self._cached_steer_count
 
     def set_steer(self, specs: Sequence[str]) -> int:
         with self._lock:
@@ -1578,18 +1610,33 @@ class Qwen4Engine:
                     self.clear_steer()
                 self._cached_steer_count = 0
                 return 0
-            if not self.supports_steer:
-                raise Qwen4Error("loaded yskn_qwen4 library does not export steering APIs (yskn_q4_add_steer)")
-            self.clear_steer()
+            self._need_steer("yskn_q4_add_steer")
             try:
-                for spec in specs:
-                    self.add_steer(spec)
-            except Exception:
-                self.clear_steer()
-                raise
-            cnt = max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
-            self._cached_steer_count = cnt
-            return cnt
+                self._replace_steer_locked(specs)
+            finally:
+                self._invalidate_conv_cache_locked()
+            return self._cached_steer_count
+
+    def select_steer(self, specs: Sequence[str], prompt_ids: Sequence[int] = ()) -> bool:
+        """Run the next request with exactly ``specs`` (none: unsteered).  Returns whether the steering changed.
+        ``prompt_ids``: its prompt, so that saving the conversation held now never drops the one it continues.
+
+        Unlike :meth:`set_steer`, conversations survive: the one held now goes to the conversation cache, and every saved
+        one can continue once its own steering is selected again.  When a spec does not load it raises, unsteered."""
+        want = tuple(str(x) for x in specs)
+        with self._lock:
+            self._need_open()
+            if want == self._steer_specs:
+                return False
+            self._need_steer("yskn_q4_add_steer")
+            cache = self.conv_cache
+            if cache is not None:
+                held = self._cache_save_tokens()
+                if held:
+                    cache.save(self, held, None if self._had_cancel else self._last_pred,
+                               protect=cache.find([int(x) for x in prompt_ids], self._steer_key(want)))
+            self._replace_steer_locked(want)
+            return True
 
     def prefill(self, ids: Sequence[int] | np.ndarray) -> int:
         """Feed ``ids`` into the engine starting from the current position; return greedy next token."""
@@ -1743,6 +1790,7 @@ class Qwen4Engine:
                 self._conv_cache = None
                 return False
             self._conv_cache = cache
+            self._select_conv_cache_locked()
             return True
 
     def host_buffer(self, nbytes: int) -> Qwen4HostBuffer:

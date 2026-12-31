@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -170,6 +171,20 @@ def steer_specs_from_args(args: Any) -> Tuple[str, ...]:
             if c:
                 parts.append(c)
     return tuple(parts)
+
+
+def steer_profiles_from_env() -> Dict[str, Tuple[str, ...]]:
+    """``$YASAKANI_STEER_PROFILES``: the steering a request may choose by name (its ``steer`` field), as ``NAME=SPEC`` entries
+    separated by ``;`` or newline.  Entries that repeat a name stack in order."""
+    out: Dict[str, Tuple[str, ...]] = {}
+    for entry in (get_env("YSKN_STEER_PROFILES", "YASAKANI_STEER_PROFILES") or "").replace("\n", ";").split(";"):
+        if not entry.strip():
+            continue
+        name, _, spec = (part.strip() for part in entry.partition("="))
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) or not spec:
+            raise YasakaniError("Invalid YASAKANI_STEER_PROFILES entry %r (expected NAME=FILE[:scale=S,attn=A,ffn=F])" % entry.strip())
+        out[name] = out.get(name, ()) + (spec,)
+    return out
 
 
 def _looks_like_safetensors(raw_bytes: bytes) -> bool:
