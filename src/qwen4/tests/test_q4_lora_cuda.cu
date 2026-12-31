@@ -11,7 +11,8 @@ using namespace yskn_q4;
 static void ck(cudaError_t e) { if (e != cudaSuccess) { std::fprintf(stderr,"CUDA: %s\n",cudaGetErrorString(e)); std::exit(1); } }
 static void require(bool b, const char* msg) { if (!b) { std::fprintf(stderr,"FAIL: %s\n",msg); std::exit(1); } }
 template<class T> static T* alloc(size_t n) { T* p; ck(cudaMalloc(&p,n*sizeof(T))); return p; }
-template<class T> static void upload(T* p,const std::vector<T>& v) { ck(cudaMemcpy(p,v.data(),v.size()*sizeof(T),cudaMemcpyHostToDevice)); }
+// A copy from pageable memory may return before it ends, and the test stream does not wait for the default one.
+template<class T> static void upload(T* p,const std::vector<T>& v) { ck(cudaMemcpy(p,v.data(),v.size()*sizeof(T),cudaMemcpyHostToDevice)); ck(cudaDeviceSynchronize()); }
 template<class T> static std::vector<T> download(T* p,size_t n) { std::vector<T> v(n); ck(cudaMemcpy(v.data(),p,n*sizeof(T),cudaMemcpyDeviceToHost)); return v; }
 static bool same(const std::vector<float>& a,const std::vector<float>& b) { return a.size()==b.size() && !std::memcmp(a.data(),b.data(),a.size()*sizeof(float)); }
 static void test(int T,int d,int rows,int stride,bool qkv) {
