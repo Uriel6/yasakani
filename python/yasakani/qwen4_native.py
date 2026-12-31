@@ -1551,9 +1551,9 @@ class Qwen4Engine:
     def _steer_changed_locked(self, specs: Tuple[str, ...]) -> None:
         """The engine now runs with ``specs``: forget the conversation in it and name the saved ones that fit."""
         self._steer_specs = specs
+        self._select_conv_cache_locked()                     # first: a reset that fails must not leave the old name
         self._cached_steer_count = max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
         self._reset_locked()
-        self._select_conv_cache_locked()
 
     def _select_conv_cache_locked(self) -> None:
         select = getattr(getattr(self, "_conv_cache", None), "select", None)
@@ -1575,9 +1575,8 @@ class Qwen4Engine:
         self._check(int(self._f["yskn_q4_add_steer"](self._handle, str(spec).encode("utf-8"))), "yskn_q4_add_steer")
         self._steer_changed_locked(self._steer_specs + (str(spec),))
 
-    def _replace_steer_locked(self, specs: Sequence[str]) -> None:
-        """Run with exactly ``specs``; with none when one of them does not load."""
-        self._clear_steer_locked()
+    def _load_steer_locked(self, specs: Sequence[str]) -> None:
+        """Stack ``specs`` on an unsteered engine, which stays unsteered when one of them does not load."""
         try:
             for spec in specs:
                 self._add_steer_locked(spec)
@@ -1611,10 +1610,8 @@ class Qwen4Engine:
                 self._cached_steer_count = 0
                 return 0
             self._need_steer("yskn_q4_add_steer")
-            try:
-                self._replace_steer_locked(specs)
-            finally:
-                self._invalidate_conv_cache_locked()
+            self.clear_steer()                               # drops the saved conversations, unless it fails
+            self._load_steer_locked(specs)
             return self._cached_steer_count
 
     def select_steer(self, specs: Sequence[str], prompt_ids: Sequence[int] = ()) -> bool:
@@ -1635,7 +1632,8 @@ class Qwen4Engine:
                 if held:
                     cache.save(self, held, None if self._had_cancel else self._last_pred,
                                protect=cache.find([int(x) for x in prompt_ids], self._steer_key(want)))
-            self._replace_steer_locked(want)
+            self._clear_steer_locked()
+            self._load_steer_locked(want)
             return True
 
     def prefill(self, ids: Sequence[int] | np.ndarray) -> int:

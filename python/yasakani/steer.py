@@ -173,6 +173,10 @@ def steer_specs_from_args(args: Any) -> Tuple[str, ...]:
     return tuple(parts)
 
 
+class SteerError(Exception):
+    """The steering of a request did not load.  The engine is left empty and unsteered."""
+
+
 def steer_profiles_from_env() -> Dict[str, Tuple[str, ...]]:
     """``$YASAKANI_STEER_PROFILES``: the steering a request may choose by name (its ``steer`` field), as ``NAME=SPEC`` entries
     separated by ``;`` or newline.  Entries that repeat a name stack in order."""

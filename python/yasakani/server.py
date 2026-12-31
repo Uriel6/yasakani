@@ -467,7 +467,12 @@ class ApiState:
         """Give the engine the steering of the request about to run (the caller holds ``gen_lock``)."""
         if self.cfg.steer_profiles:
             specs = self.cfg.steer_specs if name is None else self.cfg.steer_profiles[name]
-            self.runner.engine.select_steer(specs, prompt_ids)
+            try:
+                self.runner.engine.select_steer(specs, prompt_ids)
+            except Exception as ex:                          # noqa: BLE001 - its text may hold a path: only for the operator
+                what = "the server's steering" if name is None else "the steering profile %s" % name
+                sys.stderr.write("steer: cannot load %s: %s\n" % (what, ex))
+                raise steer.SteerError("cannot load %s" % what) from ex
 
 
 class SingleServer(ThreadingHTTPServer):

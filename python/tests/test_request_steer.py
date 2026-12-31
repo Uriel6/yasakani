@@ -125,6 +125,24 @@ class SelectSteerTests(unittest.TestCase):
             self.eng.set_steer(["/steer/a.f32", ""])
         self.assertEqual(self.eng.steer_count(), 0)
 
+    def test_a_failed_clear_keeps_every_saved_conversation(self):
+        self.eng.read_prompt(A)
+        self.eng.read_prompt(B)
+        before = self.cache.saved_tokens()
+        self.assertTrue(before)
+        with mock.patch.dict(self.eng._f, {"yskn_q4_clear_steer": lambda *_: -1}):
+            with self.assertRaisesRegex(YasakaniError, "yskn_q4_clear_steer failed"):
+                self.eng.set_steer(LIBRE)
+        self.assertEqual(self.cache.saved_tokens(), before)
+
+    def test_a_failed_reset_does_not_leave_the_cache_on_the_old_steering(self):
+        self.eng.read_prompt(A)
+        self.eng.read_prompt(B)                                  # saves A, plain
+        with mock.patch.object(self.eng, "_reset_locked", side_effect=YasakaniError("boom")):
+            with self.assertRaisesRegex(YasakaniError, "boom"):
+                self.eng.add_steer(LIBRE[0])
+        self.assertIsNone(self.cache.find(A))
+
     def test_without_a_cache(self):
         with _engine(StateMockDll(support_steer=True)) as eng:
             eng.read_prompt(A)
@@ -208,8 +226,21 @@ class ServerSteerTests(unittest.TestCase):
         self.assertEqual((specs, bool(len(prompt))), (LIBRE, True))
 
     def test_a_stack_that_does_not_load_answers_500(self):
-        self.engine.select_steer = mock.Mock(side_effect=YasakaniError("boom"))
-        self.assertEqual(self.chat(steer="libre")[0], 500)
+        self.engine.select_steer = mock.Mock(side_effect=YasakaniError("cannot open /steer/refusal.f32"))
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            code, body = self.chat(steer="libre")
+        self.assertEqual(code, 500)
+        self.assertIn("libre", body["error"]["message"])
+        self.assertNotIn("/steer", json.dumps(body))             # the path is for the operator only
+        self.assertIn("/steer/refusal.f32", log.getvalue())
+
+    def test_a_decision_endpoint_that_cannot_switch_does_not_reset_the_engine(self):
+        self.engine.select_steer = mock.Mock(side_effect=YasakaniError("cannot open /steer/default.f32"))
+        with mock.patch.object(self.engine, "reset") as reset, contextlib.redirect_stderr(io.StringIO()):
+            code, body = self.call("POST", "/v1/systemone", {})
+        self.assertEqual(code, 500)
+        self.assertNotIn("/steer", json.dumps(body))
+        reset.assert_not_called()
 
     def test_models_lists_the_names_without_paths(self):
         _, body = self.call("GET", "/v1/models")
@@ -269,15 +300,22 @@ class ServeCommandTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             file = Path(folder, "refusal.f32")
-            file.write_bytes(np.zeros((2, 16), np.float32).tobytes())
+            file.write_bytes(np.zeros((40, 2048), np.float32).tobytes())
             self.assertEqual(self.serve(f"{file}:scale=1,attn=1,ffn=1", probe), 0)
         self.assertEqual((seen["steer_profiles"], seen["loaded"], "steer" in seen), (["libre"], 0, False))
 
     def test_committed_turns_cannot_be_combined(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"YSKN_COMMITTED_TURNS_MODE": "dag"}):
             file = Path(folder, "refusal.f32")
-            file.write_bytes(np.zeros((2, 16), np.float32).tobytes())
+            file.write_bytes(np.zeros((40, 2048), np.float32).tobytes())
             with self.assertRaisesRegex(YasakaniError, "YSKN_COMMITTED_TURNS_MODE"):
+                self.serve(str(file), lambda *_: self.fail("it started"))
+
+    def test_a_raw_file_of_another_size_stops_the_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder, "refusal.f32")
+            file.write_bytes(np.zeros((2, 16), np.float32).tobytes())
+            with self.assertRaises(YasakaniError):
                 self.serve(str(file), lambda *_: self.fail("it started"))
 
     def test_a_missing_file_stops_the_start(self):

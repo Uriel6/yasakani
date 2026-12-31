@@ -516,7 +516,7 @@ def _is_vram_load_oom(ex: Exception) -> bool:
 
 def open_stack(args, *, warm: bool = True):
     from . import qwen4_gpu_plan as qplan
-    from .qwen4_native import DRAFT_NONE, Qwen4Engine, Qwen4Error, Qwen4NativeLib
+    from .qwen4_native import DRAFT_NONE, HIDDEN_SIZE, NUM_LAYERS, Qwen4Engine, Qwen4Error, Qwen4NativeLib
     from .qwen4_runner import Qwen4Runner, qwen4_loop_env_scope
     from .qwen4_tokenizer import Qwen4ChatFormatter
 
@@ -583,7 +583,8 @@ def open_stack(args, *, warm: bool = True):
         raise YasakaniError("YASAKANI_STEER_PROFILES cannot be combined with YSKN_COMMITTED_TURNS_MODE: the recorded turns do not "
                             "know the steering that wrote them")
     for profile_specs in args.steer_profiles.values():
-        c.validate_steer_specs(profile_specs)
+        # They load on first use, so a file of another size has to be found here.
+        c.validate_steer_specs(profile_specs, hidden_size=HIDDEN_SIZE, num_layers=NUM_LAYERS)
     if args.steer_profiles and not Qwen4NativeLib(getattr(args, "dll", None)).supports_steer:
         raise YasakaniError("this Qwen4 engine library does not support directional steering (yskn_q4_add_steer)")
 
