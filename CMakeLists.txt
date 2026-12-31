@@ -229,6 +229,7 @@ if(YSKN_WITH_QWEN4)
     src/qwen4/q4_moe_turbo.cu
     src/qwen4/q4_moe_lnord.cu
     src/qwen4/q4_dense_turbo.cu
+    src/qwen4/q4_mtp.cu
     src/qwen4/q4_lnord_dense.cu
     src/qwen4/q4_dflash2.cu
     src/qwen4/q4_steer.cu

@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
   bool do_tap_scan = false;
   int bench_steps = 0;
   int bench_prompt = 64;
-  std::string bench_widths_json;
+  std::string bench_widths_json, bench_mtp_json;
   bool ple_mmap = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
     else if (a == "--bench" && i + 1 < argc) bench_steps = std::stoi(argv[++i]);
     else if (a == "--bench-prompt" && i + 1 < argc) bench_prompt = std::stoi(argv[++i]);
     else if (a == "--bench-widths" && i + 1 < argc) bench_widths_json = argv[++i];
+    else if (a == "--bench-mtp" && i + 1 < argc) bench_mtp_json = argv[++i];
     else if (a == "--ple-mmap") ple_mmap = true;
     else if (a == "--loop-adapter" && i + 1 < argc) loop_adapter_path = argv[++i];
     else if (a == "--loop-passes" && i + 1 < argc) loop_passes_str = argv[++i];
@@ -71,7 +72,7 @@ int main(int argc, char** argv) {
     else if (a == "--steer" && i + 1 < argc) steer_specs.push_back(argv[++i]);
   }
   if (model_path.empty() || ple_path.empty()) {
-    std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--steer SPEC ...] [--loop-adapter <path>] [--loop-passes <1..8>] [--loop-omega <F>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512] [--bench-widths spec.json] [--ple-mmap]\n");
+    std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--steer SPEC ...] [--loop-adapter <path>] [--loop-passes <1..8>] [--loop-omega <F>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512] [--bench-widths spec.json] [--bench-mtp spec.json] [--ple-mmap]\n");
     return 2;
   }
   if (!loop_adapter_path.empty()) cli_set_env("YSKN_Q4_LOOP_ADAPTER", loop_adapter_path);
@@ -302,6 +303,72 @@ int main(int argc, char** argv) {
                                 {"cache_hits", after.first - before.first}, {"cache_misses", after.second - before.second}, {"ms", ms}};
           if (profile) row["ops_ms_per_round"] = ops;
           std::printf("WIDTH_JSON %s\n", row.dump().c_str());
+          std::fflush(stdout);
+        }
+      }
+    }
+
+    // Greedy decode of the same prompt with and without the MTP drafter (YSKN_Q4_MTP). One MTP_JSON line per arm.
+    // Spec: {"tokens": N, "prompts": [{"name", "prompt_ids", "arms": ["plain", "mtp"]}], "dump_dir": optional}
+    if (!bench_mtp_json.empty()) {
+      std::ifstream mf(bench_mtp_json);
+      const auto spec = nlohmann::json::parse(mf);
+      const int count = spec.at("tokens").get<int>();
+      if (count < 2) throw std::runtime_error("--bench-mtp: tokens >= 2 required");
+      const std::string dump_dir = spec.value("dump_dir", std::string());
+      for (const auto& p : spec.at("prompts")) {
+        const auto ids = p.at("prompt_ids").get<std::vector<int32_t>>();
+        for (const auto& mode : p.at("arms").get<std::vector<std::string>>()) {
+          if (mode != "plain" && mode != "mtp") throw std::runtime_error("--bench-mtp: unknown arm " + mode);
+          if (mode == "mtp" && !eng.has_mtp()) throw std::runtime_error("--bench-mtp: the mtp arm needs YSKN_Q4_MTP");
+          Q4MtpDump dump;
+          const bool dumping = mode == "mtp" && !dump_dir.empty();
+          if (dumping) eng.set_mtp_dump(&dump);
+          eng.reset();
+          const auto before = eng.expert_cache_stats();
+          const auto tp = std::chrono::steady_clock::now();
+          std::vector<int32_t> toks{eng.prefill(ids)};
+          const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
+          std::vector<double> round_ms, draft_ms;
+          std::vector<int> round_tokens;
+          int drafted = 0, accepted = 0;
+          while (static_cast<int>(toks.size()) <= count) {
+            const auto t0 = std::chrono::steady_clock::now();
+            Q4MtpRound r;
+            if (mode == "mtp") {
+              r = eng.mtp_round(toks.back(), count + 1 - static_cast<int>(toks.size()), use_graph);
+            } else {
+              r.tokens[0] = eng.decode_one(toks.back(), use_graph, false);
+              r.n_tokens = 1;
+            }
+            round_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            round_tokens.push_back(r.n_tokens);
+            draft_ms.push_back(r.draft_ms);
+            drafted += r.drafted;
+            accepted += r.accepted;
+            toks.insert(toks.end(), r.tokens, r.tokens + r.n_tokens);
+          }
+          const auto after = eng.expert_cache_stats();
+          if (dumping) {
+            eng.set_mtp_dump(nullptr);
+            auto save = [&](const char* name, const void* data, size_t bytes) {
+              std::ofstream f(dump_dir + "/" + p.at("name").get<std::string>() + "." + name, std::ios::binary);
+              f.write(static_cast<const char*>(data), static_cast<std::streamsize>(bytes));
+              if (!f) throw std::runtime_error(std::string("--bench-mtp: cannot write the dump file ") + name);
+            };
+            save("H.f32", dump.H.data(), dump.H.size() * 4);
+            save("ids.i32", dump.ids.data(), dump.ids.size() * 4);
+            save("hidden.f32", dump.hidden.data(), dump.hidden.size() * 4);
+            save("pos.i32", dump.pos.data(), dump.pos.size() * 4);
+            save("next.i32", dump.next.data(), dump.next.size() * 4);
+            save("draft.i32", dump.draft.data(), dump.draft.size() * 4);
+          }
+          const nlohmann::json row = {{"prompt", p.at("name")}, {"prompt_tokens", ids.size()}, {"arm", mode},
+                                      {"dump", dumping}, {"prefill_ms", prefill_ms}, {"drafted", drafted}, {"accepted", accepted},
+                                      {"cache_hits", after.first - before.first}, {"cache_misses", after.second - before.second},
+                                      {"vram_bytes", eng.vram_bytes()}, {"tokens", toks}, {"round_tokens", round_tokens},
+                                      {"round_ms", round_ms}, {"draft_ms", draft_ms}};
+          std::printf("MTP_JSON %s\n", row.dump().c_str());
           std::fflush(stdout);
         }
       }
