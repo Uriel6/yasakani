@@ -13,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
+BASE_MODEL = 'Qwen/Qwen4-35B-A3B'
+NUM_LAYERS = 40
 MODULES = ('q_proj', 'k_proj', 'v_proj', 'o_proj')
 OUTPUTS = {'q_proj': 8192, 'k_proj': 512, 'v_proj': 512, 'o_proj': 2048}
 KEY = re.compile(r'base_model\.model\.model\.(?:language_model\.)?layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.lora_([AB])\.weight\Z')
@@ -91,8 +93,10 @@ def _write_tensors(path, tensors, metadata):
     # Write next to the output and rename: a failure keeps the previous file.
     path = Path(path).resolve()
     temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    # Opened outside the try: a file that was already there is not ours to delete.
+    f = open(temporary, 'xb')
     try:
-        with open(temporary, 'xb') as f:
+        with f:
             f.write(struct.pack('<Q', len(encoded)))
             f.write(encoded)
             for raw in payload:
@@ -111,6 +115,12 @@ def convert(config_path, tensor_path, output_path, *, source=None, source_revisi
         raise ValueError('adapter config must be an object')
     if config.get('peft_type', 'LORA') != 'LORA':
         raise ValueError(f"unsupported peft_type {config['peft_type']}: expected LORA")
+    # PEFT often stores the local directory of the base model, on either kind of path.
+    base = config.get('base_model_name_or_path')
+    name = BASE_MODEL.rsplit('/', 1)[1]
+    if not isinstance(base, str) or re.split(r'[/\\]', base.rstrip('/\\'))[-1] != name:
+        raise ValueError(f'unsupported base_model_name_or_path {base!r}: '
+                         f'expected {BASE_MODEL} or a path ending in {name}')
     targets = config.get('target_modules')
     if not isinstance(targets, list) or not targets or any(x not in MODULES for x in targets):
         raise ValueError('unsupported target_modules: only q_proj, k_proj, v_proj, o_proj are supported')
@@ -144,6 +154,9 @@ def convert(config_path, tensor_path, output_path, *, source=None, source_revisi
             raise ValueError(f'unsupported target tensor: {key}')
         layer, module, part = match.groups()
         layer = int(layer)
+        if layer >= NUM_LAYERS:
+            raise ValueError(f'layer {layer} is out of range in {key}: '
+                             f'{name} has layers 0 to {NUM_LAYERS - 1}')
         if module not in targets:
             raise ValueError(f'target tensor {key} is not in target_modules')
         if array.ndim != 2:
@@ -173,7 +186,7 @@ def convert(config_path, tensor_path, output_path, *, source=None, source_revisi
             output[f'layers.{layer}.qsa_qkv.lora_{part.lower()}'] = np.concatenate(blocks[:3], axis=0)
             output[f'layers.{layer}.qsa_o.lora_{part.lower()}'] = blocks[3]
     metadata = {
-        'format': 'yskn-q4-lora-v1', 'base_model': str(config.get('base_model_name_or_path', '')),
+        'format': 'yskn-q4-lora-v1', 'base_model': base,
         'source': str(source if source is not None else config_path.parent),
         'rank': str(rank), 'lora_alpha': str(alpha),
         'scale': str(alpha / (math.sqrt(rank) if rslora else rank)),

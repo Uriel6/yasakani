@@ -266,6 +266,91 @@ class ConvertTests(unittest.TestCase):
         self.assertIn(message, p.stderr)
         self.assertEqual(out.read_bytes(), b'keep')
 
+    def refused_without_output(self, name, message):
+        """The CLI exits 2 with exactly ``message`` and creates or changes no file."""
+        out = self.root / name
+        expected = (2, '', f'qwen4_lora_convert.py: error: {message}\n')
+        files = sorted(self.root.iterdir())
+        p = self.cli(self.root, '-o', out)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), expected)
+        self.assertEqual(sorted(self.root.iterdir()), files)
+        out.write_bytes(b'keep')
+        p = self.cli(self.root, '-o', out)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), expected)
+        self.assertEqual(out.read_bytes(), b'keep')
+        self.assertEqual(sorted(self.root.iterdir()), sorted([*files, out]))
+
+    def refused_base(self, name, received):
+        self.write_input()
+        self.refused_without_output(name, (
+            f'unsupported base_model_name_or_path {received}: '
+            'expected Qwen/Qwen4-35B-A3B or a path ending in Qwen4-35B-A3B'))
+
+    def rename_layer(self, old, new):
+        self.arrays = {k.replace(f'.layers.{old}.', f'.layers.{new}.'): v for k, v in self.arrays.items()}
+
+    def test_missing_base_model_is_refused(self):
+        del self.config['base_model_name_or_path']
+        self.refused_base('absent', 'None')
+        for name, value, received in (('null', None, 'None'), ('empty', '', "''")):
+            with self.subTest(value=value):
+                self.config['base_model_name_or_path'] = value
+                self.refused_base(name, received)
+
+    def test_foreign_base_model_is_refused(self):
+        cases = ('Qwen/Qwen3.8-27B', 'Qwen/Qwen4-35B-A3B-Instruct', '/models/Qwen4-35B-A3B/checkpoint-100',
+                 '/models/my-Qwen4-35B-A3B', 'qwen/qwen4-35b-a3b', 35)
+        for i, value in enumerate(cases):
+            with self.subTest(value=value):
+                self.config['base_model_name_or_path'] = value
+                self.refused_base(f'foreign{i}', repr(value))
+
+    def test_local_base_model_directory_is_accepted(self):
+        cases = ('/data/models/Qwen4-35B-A3B', '/data/models/Qwen4-35B-A3B/', '../Qwen4-35B-A3B',
+                 'Qwen4-35B-A3B', 'C:\\models\\Qwen4-35B-A3B')
+        for i, value in enumerate(cases):
+            with self.subTest(value=value):
+                self.config['base_model_name_or_path'] = value
+                self.write_input()
+                out = self.root / f'local{i}'
+                p = self.cli(self.root, '-o', out)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, '', ''))
+                self.assertEqual(load(out)[0]['base_model'], value)
+
+    def test_last_layer_converts(self):
+        self.rename_layer(7, 39)
+        self.write_input()
+        out = self.root / 'out'
+        p = self.cli(self.root, '-o', out)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, '', ''))
+        meta, got = load(out)
+        self.assertEqual(meta['layers'], '3,39')
+        self.assertIn('layers.39.qsa_qkv.lora_a', got)
+
+    def test_layer_out_of_range_is_refused(self):
+        self.rename_layer(7, 40)
+        self.write_input()
+        key = next(k for k in self.arrays if '.layers.40.' in k)
+        self.refused_without_output(
+            'out', f'layer 40 is out of range in {key}: Qwen4-35B-A3B has layers 0 to 39')
+
+    def test_existing_temporary_file_is_kept(self):
+        # The temporary name carries the converter's process id, so the file is made in that process.
+        self.write_input()
+        out = self.root.resolve() / 'out'
+        out.write_bytes(b'keep')
+        code = ('import os, pathlib, runpy, sys; out = pathlib.Path(sys.argv[-1]); '
+                'temporary = out.with_name(f".{out.name}.{os.getpid()}.tmp"); '
+                'temporary.write_bytes(b"theirs"); print(temporary); sys.argv = sys.argv[1:]; '
+                'runpy.run_path(sys.argv[0], run_name="__main__")')
+        p = subprocess.run([sys.executable, '-B', '-c', code, str(SCRIPT), str(self.root), '-o', str(out)],
+                           capture_output=True, text=True)
+        temporary = Path(p.stdout.removesuffix('\n'))
+        self.assertEqual((p.returncode, p.stderr), (
+            2, f"qwen4_lora_convert.py: error: [Errno 17] File exists: '{temporary}'\n"))
+        self.assertEqual(temporary.read_bytes(), b'theirs')
+        self.assertEqual(out.read_bytes(), b'keep')
+
     def test_values_outside_fp16_are_refused(self):
         key = next(iter(self.arrays))
         for value in (70000, float('nan'), float('inf')):
