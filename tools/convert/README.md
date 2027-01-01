@@ -17,6 +17,21 @@ the original checkpoints of **Qwen3.8-27B**, **Gemma 4 31B**, and **Inkling-2 Mi
 | [`data/`](data/) | the four value tables (`k4`, `k6`, `k8`, `k10`), the per-matrix bit plans (`bits_light.json`, `bits_quality.json`, `bits_max_quality.json`), the 96 transcripts of the calibration; `inkling2_selfcheck.json`, the expected self-check tokens of the Inkling-2 Mini conversion with `--scheme quality` (by source revision and the SHA-256 of the `.yskn` file) |
 | [`records/`](records/) | what we got: the log of the run, and the comparison of the files with the released ones |
 
+## Qwen4 startup LoRA adapter
+
+**Work in progress: the engine cannot load the converted file yet.** This is the converter for the proposal in [#38](https://github.com/yasakani-dev/yasakani/issues/38). The CUDA kernel in `src/qwen4/q4_lora.cu` is built only into the `test_q4_lora_cuda` target, whose GPU run is still pending.
+
+`qwen4_lora_convert.py` converts a PEFT adapter for Qwen/Qwen4-35B-A3B on CPU using Python and NumPy (no PyTorch or safetensors package required):
+
+```sh
+python tools/convert/qwen4_lora_convert.py adapter-directory -o adapter.safetensors --source-revision REV
+# Alternatively, pass adapter_config.json and adapter_model.safetensors as two input paths.
+```
+
+The output is an FP16 safetensors file with `yskn-q4-lora-v1` metadata, fused QSA q/k/v LoRA matrices and a separate o projection for each represented layer. Missing modules are zero-filled. Only QSA `q_proj`, `k_proj`, `v_proj`, and `o_proj` are supported for now, and `target_modules` must list them (a PEFT regex string is rejected); adapters targeting GDN, experts, or other modules and incompatible PEFT options are rejected when set to a non-empty value, including token-triggered LoRA, layer replication, target parameters, trainable tokens, QALoRA, BDLoRA, and Arrow, Astra, KaSA, MonteCLoRA, VeLoRA, and Megatron variant configs. The A/B weights must be relative to the original base model: adapters whose `init_lora_weights` is `pissa`, `pissa_niter_*`, `olora`, `corda`, `loftq` or `lora_ga` train against a modified base and are rejected; re-save them with PEFT's `path_initial_model_for_weight_conversion` first (which writes `init_lora_weights: true`). Other initialization metadata, such as EVA, is accepted. This converter does not modify the base model.
+
+The adapter must be one for Qwen4-35B-A3B: `base_model_name_or_path` in `adapter_config.json` has to be `Qwen/Qwen4-35B-A3B` or a path whose last component is `Qwen4-35B-A3B` (PEFT often stores the local directory). A missing or any other value is rejected, and so is a tensor for a layer outside 0 to 39 (the model has 40 layers). The check reads only that name, not the weights of the base model. A rejected adapter exits with code 2 and writes no output. The output is written to a temporary file next to it and then renamed; if that temporary file already exists, the conversion fails and leaves it as it is.
+
 ## What the conversion does
 
 [docs/TECHNOLOGY.md](../../docs/TECHNOLOGY.md) (section 3.2) explains it in words. In detail, for every matrix W of the 64 layers

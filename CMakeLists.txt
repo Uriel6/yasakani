@@ -414,6 +414,13 @@ if(YSKN_WITH_QWEN4)
     RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
   )
   if(NOT YSKN_HIP)
+    add_executable(test_q4_lora_cuda EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_lora_cuda.cu src/qwen4/q4_lora.cu)
+    target_include_directories(test_q4_lora_cuda PRIVATE src/qwen4)
+    set_target_properties(test_q4_lora_cuda PROPERTIES CUDA_ARCHITECTURES OFF)
+    target_compile_definitions(test_q4_lora_cuda PRIVATE NOMINMAX)
+    target_compile_options(test_q4_lora_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${YSKN_Q4_GENCODE_FLAGS}>)
+    target_link_libraries(test_q4_lora_cuda PRIVATE CUDA::cudart)
+
     add_executable(test_q4_logit_readout EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_logit_readout.cu)
     set_target_properties(test_q4_logit_readout PROPERTIES CUDA_ARCHITECTURES OFF)
     target_compile_definitions(test_q4_logit_readout PRIVATE NOMINMAX)
