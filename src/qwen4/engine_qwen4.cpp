@@ -221,6 +221,32 @@ inline float ple_e4m3_host(uint8_t b) {
   return f16_to_f32_host(h) * 256.0f;
 }
 
+// Stage B (YSKN_Q4_PF_BLOCK) scoped guard: points the d_H_ member at one sub-chunk's rows
+// (base + row0 * 8192) and optionally moves pos_ to the sub-chunk's position, restoring both on
+// every exit, exceptions included. Only used inside prefill_internal's block path: prefill never
+// captures a graph and no load-time code holds d_H_ (graphs are decode/verify only, engine_qwen4.cpp
+// :1596-1610), so the guard is never active while d_H_ is captured.
+class PfBlockScope {
+  float*& d_h_slot_;
+  float* const saved_h_;
+  int32_t* pos_slot_;
+  const int32_t saved_pos_;
+  const bool pos_guarded_;
+
+ public:
+  PfBlockScope(float*& d_h, int row0, int32_t* pos, int32_t pos_val)
+      : d_h_slot_(d_h), saved_h_(d_h), pos_slot_(pos), saved_pos_(pos ? *pos : 0), pos_guarded_(pos != nullptr) {
+    d_h_slot_ = saved_h_ + static_cast<size_t>(row0) * 8192;
+    if (pos_guarded_) *pos_slot_ = pos_val;
+  }
+  ~PfBlockScope() {
+    d_h_slot_ = saved_h_;
+    if (pos_guarded_) *pos_slot_ = saved_pos_;
+  }
+  PfBlockScope(const PfBlockScope&) = delete;
+  PfBlockScope& operator=(const PfBlockScope&) = delete;
+};
+
 struct PrefillProf {
   enum Cat {
     P_EMB_PLE = 0,
@@ -236,6 +262,7 @@ struct PrefillProf {
     P_QSA_O_HC,
     P_MOE_ROUTER,
     P_MOE_ROUTED,
+    P_MOE_STAGE,
     P_MOE_SHARED,
     P_MLP_HC,
     P_LOGITS,
@@ -246,12 +273,15 @@ struct PrefillProf {
       "embed+ple", "hc_pre (x80)", "gdn.qkvz+ab (x30)", "gdn.chunk64 (x30)",
       "gdn.norm_gate (x30)", "gdn.out+hc (x30)", "qsa.qkv_idx (x10)", "qsa.prep (x10)",
       "qsa.idx_sel (x10)", "qsa.attn (x10)", "qsa.o+hc (x10)", "moe.router (x40)",
-      "moe.routed (x40)", "moe.shared (x40)", "mlp.hc_comb (x40)", "final_hc+lm_head",
+      "moe.routed (x40)", "pf.stage_copy", "moe.shared (x40)", "mlp.hc_comb (x40)", "final_hc+lm_head",
       "dflash.commit_kv"
   };
   struct Span { cudaEvent_t a, b; int cat; };
   std::vector<Span> spans;
   bool active = false;
+  uint64_t stage_bytes = 0;  // bytes copied into the staging buffer (YSKN_Q4_PF_STAGE_HOST), printed per prefill
+  uint64_t blocks = 0;       // large prefill blocks formed (YSKN_Q4_PF_BLOCK), printed per prefill
+  uint64_t block_subchunks = 0;  // 512-token sub-chunks run inside blocks
   static bool enabled() {
     static int v = -1;
     if (v < 0) {
@@ -263,6 +293,9 @@ struct PrefillProf {
   void begin() {
     active = enabled();
     spans.clear();
+    stage_bytes = 0;
+    blocks = 0;
+    block_subchunks = 0;
   }
   void mark_a(int cat, cudaStream_t s) {
     if (!active) return;
@@ -310,6 +343,15 @@ struct PrefillProf {
         std::fprintf(stderr, "  %-20s : %7.2f ms (%5.1f%%)  [calls=%d]\n",
                      kNames[c], sum[c], 100.0 * sum[c] / std::max(tot, 1e-9), cnt[c]);
       }
+    }
+    if (cnt[P_MOE_STAGE] > 0) {
+      std::fprintf(stderr, "  staging copies: %.1f MiB copied (%d copies)\n",
+                   double(stage_bytes) / 1048576.0, cnt[P_MOE_STAGE]);
+    }
+    if (blocks > 0) {
+      std::fprintf(stderr, "  prefill blocks: %llu (%llu sub-chunks)\n",
+                   static_cast<unsigned long long>(blocks),
+                   static_cast<unsigned long long>(block_subchunks));
     }
     std::fflush(stderr);
   }
@@ -1183,12 +1225,55 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
                 xc_prefill ? "decode fills, prompt reads use the slots" : "decode only", c.check ? ", invariant check ON" : "");
     std::fflush(stdout);
   }
+  // S10: decided here, once, whether stage B blocks (YSKN_Q4_PF_BLOCK=N) can ever form; only then are the extra
+  // d_H_ rows and, on their behalf, the staging buffer reserved.  The planner uses this value, not the option, so
+  // a block can never exceed the rows allocated below.
+  bool host_layers_lnord = true;
+  for (int l = L_ - host_expert_layers_; l < L_; ++l) {
+    const auto& mw = layers_[size_t(l)].moe_lnord;
+    if (!layers_[size_t(l)].moe_is_lnord || !mw.w13_lno || !mw.w2_lno) host_layers_lnord = false;
+  }
+  pf_block_rows_ = yskn_q4::pf_block_rows(yskn_q4::pf_block_size(), max_ctx_, loop_.on, !dflash2_path.empty(),
+                                          yskn_q4::align_prefill_tail(), host_expert_layers_, host_layers_lnord,
+                                          ple_layer_idx_ >= L_ - host_expert_layers_);
+  // Stage A (YSKN_Q4_PF_STAGE_HOST=1) and stage B: one VRAM staging buffer for the host-resident LNORD codes,
+  // allocated when either needs it (S3 and S9 stay independent).  Its own allocation, sized for the largest host layer.
+  const bool stage_opt_on = yskn_q4::pf_stage_host_enabled();
+  if ((stage_opt_on || pf_block_rows_ > 0) && host_expert_layers_ > 0) {
+    std::vector<size_t> layer_bytes(static_cast<size_t>(host_expert_layers_));
+    for (int l = L_ - host_expert_layers_; l < L_; ++l) {
+      const auto& mw = layers_[size_t(l)].moe_lnord;
+      if (!layers_[size_t(l)].moe_is_lnord || !mw.w13_lno || !mw.w2_lno)
+        throw std::runtime_error("YSKN_Q4_PF_STAGE_HOST: host layer " + std::to_string(l) + " is not LNORD");
+      layer_bytes[size_t(l - (L_ - host_expert_layers_))] =
+          yskn_q4::pf_stage_layer_bytes(mw.E, mw.H, mw.I, mw.effective_k_w13(), mw.effective_k_w2());
+    }
+    const size_t stage_bytes = yskn_q4::pf_stage_buffer_bytes(layer_bytes.data(), host_expert_layers_);
+    VramTag vt_pf("pf staging buffer");
+    try {
+      pf_stage_buf_ = static_cast<uint4*>(alloc_gpu(stage_bytes));
+    } catch (const std::runtime_error& ex) {
+      // Keeps the original text (a load out of device memory is recognised by it) and names what did not fit.
+      const std::string unset = pf_block_rows_ == 0 ? "YSKN_Q4_PF_STAGE_HOST"
+                                : stage_opt_on ? "YSKN_Q4_PF_STAGE_HOST / YSKN_Q4_PF_BLOCK"
+                                               : "YSKN_Q4_PF_BLOCK";
+      throw std::runtime_error(std::string(ex.what()) + " (prefill staging buffer: " + std::to_string(stage_bytes) +
+                               " B (" + std::to_string(stage_bytes >> 20) + " MiB) for the largest host LNORD layer; " +
+                               "unset " + unset + " or free VRAM)");
+    }
+    std::printf("[EngineQwen4] prefill staging buffer: %.1f MiB VRAM, sized for the largest host LNORD layer (%s)\n",
+                double(stage_bytes) / 1048576.0, stage_opt_on ? "YSKN_Q4_PF_STAGE_HOST=1" : "YSKN_Q4_PF_BLOCK");
+    std::fflush(stdout);
+  }
   vram_trace_phase("activations", vram_bytes());
   VramTag vt_act("activations(kTmax)");
   d_ids_ = static_cast<int32_t*>(alloc_gpu(kTmax * sizeof(int32_t)));
   d_pos0_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
   d_tok_out_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
-  d_H_ = static_cast<float*>(alloc_gpu(size_t(kTmax) * 8192 * 4));
+  // S10: d_H_ holds a whole block's rows (32 KiB per token) only when blocks can form, else today's kTmax rows.
+  // The scoped guard moves it per sub-chunk inside a block.
+  const int d_h_rows = std::max(pf_block_rows_, int(kTmax));
+  d_H_ = static_cast<float*>(alloc_gpu(size_t(d_h_rows) * 8192 * 4));
   d_Hn_ = static_cast<float*>(alloc_gpu(size_t(kTmax) * 8192 * 4));
   d_Hn_h_ = static_cast<__half*>(alloc_gpu(size_t(kTmax) * 8192 * 2));
   d_Hn_qx_ = static_cast<int32_t*>(alloc_gpu(size_t(kTmax) * 2048 * 4));
@@ -2029,9 +2114,11 @@ void EngineQwen4::reset_state() {
   ck(cudaStreamSynchronize(st_), "reset sync");
   if (st_ple_) ck(cudaStreamSynchronize(st_ple_), "reset ple sync");
   ple_stage_busy_ = false;
+  pf_half_block_ = false;
 }
 
 void EngineQwen4::truncate_history(int new_pos) {
+  require_whole_state();
   hybrid_.truncate(new_pos);
 }
 
@@ -3007,6 +3094,45 @@ void EngineQwen4::run_decoder_layer(
        attn_skip_q8_for(layers_[lid + 1]) && !attn_need_xh_for(layers_[lid + 1]));
   bool sh_gate_deferred = false;
 #endif
+  // Stage A (YSKN_Q4_PF_STAGE_HOST=1): for prefill chunks of exactly 512 tokens, copy this layer's
+  // host-resident LNORD codes into the VRAM staging buffer on st_ and let the routed MoE read the buffer.
+  // Decode, verify blocks, shorter chunks, the loop adapter and HIP keep today's path; layers_ never changes.
+  // Stage B (YSKN_Q4_PF_BLOCK): inside a block the codes are staged once per host layer and block —
+  // the first sub-chunk copies, the rest reuse the buffer through pf_staged_layer_. It is cleared at
+  // the end of the block and on exceptions (prefill_internal). Chunks outside blocks keep following
+  // YSKN_Q4_PF_STAGE_HOST only.
+  Q4MoeLnordWeights mw_routed = lw.moe_lnord;
+  const bool stage_routed = yskn_q4::pf_stage_chunk(yskn_q4::pf_stage_host_enabled(), prefill_qsa, T,
+                                                    lw.moe_lnord.experts_in_host, loop_.on) &&
+                           pf_stage_buf_ != nullptr;
+  const bool block_host = pf_block_host_run_ && lw.moe_lnord.experts_in_host && pf_stage_buf_ != nullptr &&
+                          lw.moe_lnord.w13_lno && lw.moe_lnord.w2_lno;
+  const bool stage_copy = block_host ? (pf_staged_layer_ != lid) : stage_routed;
+  const bool stage_use = block_host || stage_routed;
+  if (stage_use) {
+    const size_t w13_bytes = yskn_q4::pf_stage_w2_offset(lw.moe_lnord.E, lw.moe_lnord.H, lw.moe_lnord.I,
+                                                         lw.moe_lnord.effective_k_w13());
+    const size_t w2_bytes = static_cast<size_t>(lw.moe_lnord.E) *
+                            yskn_q4::pf_lnord_matrix_bytes(lw.moe_lnord.H, lw.moe_lnord.I, lw.moe_lnord.effective_k_w2());
+    if (stage_copy) {
+      if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_STAGE, st_);
+      ck(cudaMemcpyAsync(pf_stage_buf_, lw.moe_lnord.w13_lno, w13_bytes, cudaMemcpyDeviceToDevice, st_), "pf stage w13");
+      ck(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(pf_stage_buf_) + w13_bytes, lw.moe_lnord.w2_lno, w2_bytes,
+                         cudaMemcpyDeviceToDevice, st_), "pf stage w2");
+      if (pf_prof) {
+        g_pf_prof.mark_b(st_);
+        g_pf_prof.stage_bytes += w13_bytes + w2_bytes;
+      }
+      if (block_host) pf_staged_layer_ = lid;
+    }
+    // The T > 1 kernels prefer the eptr_mt tables over the base; null them so the kernels read the staging buffer.
+    mw_routed.w13_lno = pf_stage_buf_;
+    mw_routed.w2_lno = reinterpret_cast<const uint4*>(reinterpret_cast<uint8_t*>(pf_stage_buf_) + w13_bytes);
+    mw_routed.w13_eptr_mt = nullptr;
+    mw_routed.w2_eptr_mt = nullptr;
+    // The codes now live in VRAM: use the slicing of VRAM layers, not the host-RAM one.
+    mw_routed.experts_in_host = false;
+  }
   if (lw.moe_is_lnord) {
     const bool fuse_lnord_sh9 =
         allow_lnord_hc &&
@@ -3040,7 +3166,7 @@ void EngineQwen4::run_decoder_layer(
       mlp_hc.Hn_qx_next  = next_Hn ? hn_qx_dst : nullptr;
       mlp_hc.Hn_xsc_next = next_Hn ? hn_xsc_dst : nullptr;
       mlp_hc.eps         = eps_;
-      launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, &sh, &mlp_hc, nullptr,
+      launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, &sh, &mlp_hc, nullptr,
                                  T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
       mlp_hc_done = true;
     } else {
@@ -3098,12 +3224,12 @@ void EngineQwen4::run_decoder_layer(
           mlp_hc.sh_gu_contiguous = lw.sh_gu_contiguous;
         }
 #endif
-        launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, &mlp_hc, nullptr,
+        launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, nullptr, &mlp_hc, nullptr,
                                    T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
         mlp_hc_done = true;
       } else if (fuse_lnord_sh) {
         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_ROUTED, st_);
-        launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, nullptr, d_y_,
+        launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, nullptr, nullptr, d_y_,
                                    T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
         if (pf_prof) g_pf_prof.mark_b(st_);
         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_SHARED, st_);
@@ -3154,7 +3280,7 @@ void EngineQwen4::run_decoder_layer(
           ck(cudaEventRecord(ev_ple_done_, st_ple_), "rec pf_sh_done");
 
           if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_ROUTED, st_);
-          launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, nullptr, d_y_,
+          launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, nullptr, nullptr, d_y_,
                                      T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
           if (pf_prof) g_pf_prof.mark_b(st_);
           ck(cudaStreamWaitEvent(st_, ev_ple_done_, 0), "wait pf_sh_done");
@@ -3169,7 +3295,7 @@ void EngineQwen4::run_decoder_layer(
 #endif
         {
           if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_ROUTED, st_);
-          launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, nullptr, d_y_,
+          launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, mw_routed, nullptr, nullptr, d_y_,
                                      T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
           if (pf_prof) g_pf_prof.mark_b(st_);
           if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_SHARED, st_);
@@ -3313,7 +3439,8 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
                                  const int32_t* d_vis_pos_idx, int n_vis_toks,
                                  bool lm_argmax_only,
                                  bool allow_sh_overlap,
-                                 bool prefill_qsa) {
+                                 bool prefill_qsa,
+                                 int stop_layer) {
   if (loop_.on && T > loop_.max_tokens) {
     throw std::runtime_error("EngineQwen4::forward_tokens T=" + std::to_string(T) +
                              " exceeds loop_.max_tokens=" + std::to_string(loop_.max_tokens));
@@ -3413,12 +3540,20 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
   if (pf_prof) g_pf_prof.mark_b(st_);
 
   if (!loop_.on) {
-    for (int i = 0; i < L_; ++i) {
+    // Stage B (YSKN_Q4_PF_BLOCK): stop_layer >= 0 runs only layers 0..stop_layer-1; the last one gets
+    // next_norm/next_Hn null (S9: the fused combine is replaced by the standalone norm at the start of
+    // the next layer) and the function returns before the final norm and logits. Default (-1) is exactly
+    // today's code.
+    const bool early_stop = (stop_layer >= 0);
+    const int n_layers = early_stop ? std::min(stop_layer, L_) : L_;
+    for (int i = 0; i < n_layers; ++i) {
       const float* next_norm = nullptr;
       float* next_Hn = nullptr;
       const uint16_t* next_w_inj = nullptr;
       bool next_hn_fp8 = false;
-      if (i + 1 < L_) {
+      if (early_stop && i == n_layers - 1) {
+        // last run layer of the block's prefix: no fused combine into the next layer.
+      } else if (i + 1 < L_) {
         if (!layers_[i + 1].has_ple) {
           next_norm = layers_[i + 1].attn_hc_norm;
           next_Hn = d_Hn_;
@@ -3449,6 +3584,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
                         allow_sh_overlap);
 #endif
     }
+    if (early_stop) return;
   } else {
     const int cs = loop_.cfg.core_start;
     const int ce = loop_.cfg.core_end;
@@ -3695,6 +3831,7 @@ void EngineQwen4::prefill_pointer(const int32_t* ids, int n_tokens, const int32_
 
 int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk,
                              float* out_hidden) {
+  require_whole_state();
   const int N = static_cast<int>(ids.size());
   if (N < 0 || N > kv_limit_ - pos_) {
     throw std::runtime_error("EngineQwen4::prefill exceeds max_ctx");
@@ -3772,18 +3909,8 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     prepare_ple(0, ple_chunk_T(pos_, 0));
   }
 #endif
-  while (off < N) {
-    check_prefill_cancel();
-#if defined(YSKN_HIP_RDNA4)
-    // Dense prefix uses 1024-token chunks;
-    // sparse long-context chunks (pos >= 2048) use kTmax=2048 to halve MoE weight bandwidth
-    int cap = (pos_ < 2048) ? std::min(1024, kTmax) : idx_chunk_cap;
-#else
-    int cap = q4_qsa_is_sparse(pos_ + kTmax - 1) ? idx_chunk_cap : kTmax;
-#endif
-    cap = std::min(cap, loop_chunk_cap);
-    const int T = yskn_q4::prefill_chunk_rows(N - off, cap, align_tail);
-    const bool is_last = (off + T == N);
+  // Steps shared by today's chunk loop and the block path below.
+  auto stage_chunk_inputs = [&](int T) {
     ck(cudaMemcpyAsync(d_ids_, ids + off, T * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill ids");
 #if defined(YSKN_HIP_RDNA4)
     if (!ple_is_mmap_) {
@@ -3805,6 +3932,123 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     } else
 #endif
     if (ple_is_mmap_) stage_ple_mmap_async(ids + off, T);
+  };
+  auto advance_ple_ctx = [&](int T) {
+    if (T >= 2) {
+      ple_ctx2_h_[0] = ids[off + T - 2];
+      ple_ctx2_h_[1] = ids[off + T - 1];
+    } else if (T == 1) {
+      ple_ctx2_h_[0] = ple_ctx2_h_[1];
+      ple_ctx2_h_[1] = ids[off];
+    }
+  };
+  auto capture_penultimate_ckpt = [&]() {
+    ck(cudaStreamSynchronize(st_), "prefill penultimate ckpt sync");
+    ple_stage_busy_ = false;
+    hybrid_.append_tokens(ids + appended_off, off - appended_off);
+    append_committed_tokens(ids + appended_off, off - appended_off);
+    appended_off = off;
+    capture_prompt_boundary_checkpoint();
+  };
+#if !defined(YSKN_HIP_RDNA4)
+  // Stage B (YSKN_Q4_PF_BLOCK): k sub-chunks of 512 tokens. The VRAM layers run chunk by chunk, as today;
+  // then each host layer is copied once to VRAM and runs for all k sub-chunks. There is no cancellation
+  // check inside: a cancelled prefill must leave every layer at the same position.
+  const int first_host = L_ - host_expert_layers_;
+  auto run_block = [&](int k) {
+    constexpr int kSub = 512;
+    struct HostRun {
+      bool& on;
+      int& staged;
+      ~HostRun() { on = false; staged = -1; }
+    } host_run{pf_block_host_run_, pf_staged_layer_};
+    const int block_pos = pos_;
+    pf_pos0_h_.resize(size_t(k));  // read by queued copies until the final sync
+    for (int j = 0; j < k; ++j) pf_pos0_h_[size_t(j)] = block_pos + j * kSub;
+    // S11: from the first change of state to the final sync, a failure leaves the engine marked as unusable.
+    yskn_q4::PfBlockMark half_done(pf_half_block_, [this]() noexcept {
+      (void)cudaStreamSynchronize(st_);
+      if (st_ple_) (void)cudaStreamSynchronize(st_ple_);
+      (void)cudaGetLastError();  // the failure is already on its way up; keep it out of the next launch check
+      ple_stage_busy_ = false;
+      g_pf_prof.abort();
+    });
+    for (int j = 0; j < k; ++j) {
+      stage_chunk_inputs(kSub);
+      {
+        PfBlockScope scope(d_H_, j * kSub, nullptr, 0);
+        forward_tokens(kSub, false, nullptr, -1, false, nullptr, nullptr, nullptr, 0, false, true,
+                       /*prefill_qsa=*/true, /*stop_layer=*/first_host);
+      }
+      ck(cudaGetLastError(), "prefill block forward_tokens");
+      advance_ple_ctx(kSub);
+      pos_ += kSub;
+      off += kSub;
+      if (pipeline_ple) {
+        // A block never holds the last chunk, so there is always a next one to prepare.
+        ple_slot ^= 1;
+        prepare_ple(off, ple_chunk_T(pos_, off));
+      }
+      ck(cudaStreamSynchronize(st_), "prefill block chunk sync");
+      ple_stage_busy_ = false;
+    }
+    const bool pf_prof = g_pf_prof.active;
+    __half* hn_h_dst = (hc_is_nvfp4_ || hc_is_mxfp8_) ? d_Hn_h_ : nullptr;
+    int32_t* hn_qx_dst = hc_is_q8_ ? d_Hn_qx_ : nullptr;
+    float* hn_xsc_dst = hc_is_q8_ ? d_Hn_xsc_ : nullptr;
+    pf_block_host_run_ = true;
+    for (int lid = first_host; lid < L_; ++lid) {
+      for (int j = 0; j < k; ++j) {
+        const int sub_pos = pf_pos0_h_[size_t(j)];
+        PfBlockScope scope(d_H_, j * kSub, &pos_, sub_pos);
+        ck(cudaMemcpyAsync(d_pos0_, &pf_pos0_h_[size_t(j)], sizeof(int32_t), cudaMemcpyHostToDevice, st_),
+           "prefill block pos0");
+        if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MLP_HC, st_);
+        launch_q4_hc_norm(d_H_, layers_[size_t(lid)].attn_hc_norm, d_Hn_, hn_h_dst, hn_qx_dst, hn_xsc_dst,
+                          kSub, H_, hc_, eps_, st_);
+        if (pf_prof) g_pf_prof.mark_b(st_);
+        run_decoder_layer(lid, nullptr, kSub, /*verify_m8=*/false, /*prefill_qsa=*/true,
+                          q4_qsa_is_sparse(sub_pos + kSub - 1), (sub_pos + kSub) / 4,
+                          /*use_pdl_hc=*/false, /*use_pdl_lin=*/false, pf_prof, /*capture_dflash_tap=*/false,
+                          /*next_norm=*/nullptr, /*next_Hn=*/nullptr, nullptr, nullptr, nullptr, false,
+                          /*allow_sh_overlap=*/true);
+      }
+      ck(cudaGetLastError(), "prefill block host layer");
+      yskn_q4::pf_block_fault_point();
+    }
+    ck(cudaStreamSynchronize(st_), "prefill block sync");
+    half_done.done();
+    if (do_pf_prof) {
+      g_pf_prof.blocks += 1;
+      g_pf_prof.block_subchunks += uint64_t(k);
+    }
+  };
+#endif
+  while (off < N) {
+    check_prefill_cancel();
+#if !defined(YSKN_HIP_RDNA4)
+    const int block_k = pf_stage_buf_ == nullptr ? 0 : yskn_q4::pf_block_subchunks(
+        N - off, pf_block_rows_, loop_.on, dflash_ != nullptr, /*taps_active=*/false, /*hip=*/false,
+        align_tail, host_expert_layers_, /*host_layers_lnord=*/true,
+        /*host_layers_have_ple=*/ple_layer_idx_ >= first_host, out_chk != nullptr || out_hidden != nullptr);
+    if (block_k > 0) {
+      run_block(block_k);
+      check_prefill_cancel();
+      if (capture_prompt_ckpt && (N - off) <= kTmax) capture_penultimate_ckpt();
+      continue;
+    }
+#endif
+#if defined(YSKN_HIP_RDNA4)
+    // Dense prefix uses 1024-token chunks;
+    // sparse long-context chunks (pos >= 2048) use kTmax=2048 to halve MoE weight bandwidth
+    int cap = (pos_ < 2048) ? std::min(1024, kTmax) : idx_chunk_cap;
+#else
+    int cap = q4_qsa_is_sparse(pos_ + kTmax - 1) ? idx_chunk_cap : kTmax;
+#endif
+    cap = std::min(cap, loop_chunk_cap);
+    const int T = yskn_q4::prefill_chunk_rows(N - off, cap, align_tail);
+    const bool is_last = (off + T == N);
+    stage_chunk_inputs(T);
     forward_tokens(T, is_last && compute_logits, is_last ? out_chk : nullptr, -1, false,
                    nullptr, nullptr, nullptr, 0, false, true, /*prefill_qsa=*/true);
     ck(cudaGetLastError(), "prefill forward_tokens");
@@ -3834,13 +4078,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
         if (do_pf_prof) g_pf_prof.mark_b(st_);
       }
     }
-    if (T >= 2) {
-      ple_ctx2_h_[0] = ids[off + T - 2];
-      ple_ctx2_h_[1] = ids[off + T - 1];
-    } else if (T == 1) {
-      ple_ctx2_h_[0] = ple_ctx2_h_[1];
-      ple_ctx2_h_[1] = ids[off];
-    }
+    advance_ple_ctx(T);
     pos_ += T;
     off += T;
     if (!is_last) {
@@ -3875,12 +4113,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
         check_prefill_cancel();
       }
       if (capture_prompt_ckpt && (N - off) <= cap) {
-        ck(cudaStreamSynchronize(st_), "prefill penultimate ckpt sync");
-        ple_stage_busy_ = false;
-        hybrid_.append_tokens(ids + appended_off, off - appended_off);
-        append_committed_tokens(ids + appended_off, off - appended_off);
-        appended_off = off;
-        capture_prompt_boundary_checkpoint();
+        capture_penultimate_ckpt();
       }
     }
   }
@@ -3916,6 +4149,7 @@ int32_t EngineQwen4::prefill_multimodal(
   if (n_vis_toks == 0 && image_grids.empty() && video_grids.empty()) {
     return prefill(ids, out_chk);
   }
+  require_whole_state();
   const int N = int(ids.size());
   if (N <= 0) throw std::runtime_error("EngineQwen4::prefill_multimodal empty ids");
   if (N > kv_limit_ - pos_) {
@@ -4056,6 +4290,7 @@ int32_t EngineQwen4::prefill_multimodal(
 }
 
 int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draft) {
+  require_whole_state();
   if (pos_ + 1 > kv_limit_) {
     throw std::runtime_error("EngineQwen4::decode_one exceeds max_ctx");
   }
@@ -4147,6 +4382,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     return res;
   }
 
+  require_whole_state();  // the fallback above is refused by decode_one
   reserve_kv(pos_ + 8);  // verifier writes the whole tile, including rejected draft positions
   ensure_verify_buffers();
   maybe_capture_rolling_checkpoint();
@@ -4695,6 +4931,7 @@ void EngineQwen4::materialize_logits() {
 
 template <class Read>
 bool EngineQwen4::read_frontier_logits(Read&& read) {
+  require_whole_state();
   if (!has_frontier_logits()) return false;
   try {
     materialize_logits();
@@ -4829,6 +5066,7 @@ void EngineQwen4::verify_stage_m8_impl(
 }
 
 void EngineQwen4::verify_stage_m8(const int32_t* ids, int M, float* out_logits_opt, int32_t* out_argmax) {
+  require_whole_state();
   if (!ids || M < 1 || M > 8) {
     throw std::invalid_argument("EngineQwen4::verify_stage_m8 requires 1 <= M <= 8 and non-null ids");
   }
@@ -4851,6 +5089,7 @@ void EngineQwen4::verify_stage_m8(const int32_t* ids, int M, float* out_logits_o
 }
 
 void EngineQwen4::verify_commit_m8(int n_commit) {
+  require_whole_state();
   if (!staged_verify_active_) {
     throw std::runtime_error("EngineQwen4::verify_commit_m8: no staged verify pass");
   }
@@ -4873,6 +5112,7 @@ void EngineQwen4::verify_commit_m8(int n_commit) {
 void EngineQwen4::verify_batch_logits(
     const int32_t* tokens, int32_t n,
     float* logits_out, int32_t* argmax_out, float* top1_val_out) {
+  require_whole_state();
   if (!tokens || n < 1 || n > 8) {
     throw std::invalid_argument("EngineQwen4::verify_batch_logits requires 1 <= n <= 8 and non-null tokens");
   }
@@ -4946,6 +5186,7 @@ void EngineQwen4::verify_nll(
     const int32_t* tokens, int32_t n_tokens, int32_t eval_start,
     float* nll_out, int32_t* argmax_out, float* margin_out,
     int32_t* nonfinite_out) {
+  require_whole_state();
   if (!tokens || n_tokens < 2 || eval_start < 0 || eval_start >= n_tokens - 1) {
     throw std::invalid_argument("EngineQwen4::verify_nll requires n_tokens >= 2 and 0 <= eval_start < n_tokens - 1");
   }
@@ -5077,6 +5318,7 @@ void EngineQwen4::verify_nll(
 }
 
 void EngineQwen4::profile_decode(int iters) {
+  require_whole_state();
   if (iters <= 0 || int64_t(pos_) + iters + 4 > kv_limit_)
     throw std::invalid_argument("profile_decode exceeds max_ctx");
   reserve_kv(pos_ + iters + 4);
@@ -5485,6 +5727,7 @@ void EngineQwen4::profile_decode(int iters) {
 }
 
 void EngineQwen4::profile_verify_m8(int iters) {
+  require_whole_state();
   if (iters <= 0 || int64_t(pos_) + 4LL * iters + 20 > kv_limit_)
     throw std::invalid_argument("profile_verify_m8 exceeds max_ctx");
   reserve_kv(pos_ + 4 * iters + 20);
@@ -6063,11 +6306,13 @@ void EngineQwen4::state_segments(bool logits_valid, F&& f) const {
 }
 
 uint64_t EngineQwen4::state_bytes() const {
+  require_whole_state();
   if (pos_ < 1) throw Q4StateBadCall("state_bytes: the engine holds no conversation (position 0)");
   return q4_state_blob_bytes(state_config(), pos_);
 }
 
 uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
+  require_whole_state();
   if (pos_ < 1) throw Q4StateBadCall("state_save: the engine holds no conversation (position 0)");
   if (rope_delta_ != 0) throw Q4StateBadCall("state_save: multimodal (3D MRoPE) state is not saved");
   const Q4StateConfig cfg = state_config();
@@ -6158,6 +6403,7 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
     reset_token_history(pos_);
   }
   if (!hd.logits_unavailable) frontier_logits_.publish(pos_);
+  pf_half_block_ = false;  // S11: every segment was rewritten from a full saved state
   capture_prompt_boundary_checkpoint();
   trim_kv();
 }
@@ -6361,7 +6607,7 @@ bool EngineQwen4::capture_checkpoint_to_slot(int slot_idx) noexcept {
 }
 
 void EngineQwen4::capture_prompt_boundary_checkpoint() noexcept {
-  if (pos_ <= 0 || rope_delta_ != 0) return;
+  if (pf_half_block_ || pos_ <= 0 || rope_delta_ != 0) return;  // S11: nothing of a half-done block is saved
   const uint64_t ph = current_prefix_hash_at(pos_);
   if (ph == 0) return;
   const Q4StateConfig cfg = state_config();
@@ -6399,6 +6645,7 @@ void EngineQwen4::maybe_capture_rolling_checkpoint() noexcept {
 }
 
 bool EngineQwen4::truncate(int32_t new_pos) {
+  require_whole_state();
   if (new_pos < 0 || new_pos > pos_) {
     throw std::invalid_argument("EngineQwen4::truncate: new_pos out of range");
   }

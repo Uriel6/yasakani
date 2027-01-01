@@ -370,6 +370,7 @@ class Qwen4V2Adapter final : public yskn::IEngine,
   }
 
   void truncate(int32_t new_pos) override {
+    eng_->require_whole_state();  // position() is negative then: report that, not a bad new_pos
     if (new_pos < 0 || new_pos > eng_->position()) {
       throw std::invalid_argument("truncate: new_pos out of range");
     }
@@ -442,6 +443,7 @@ class Qwen4V2Adapter final : public yskn::IEngine,
     if (!out || max_out < 1) {
       throw std::invalid_argument("state_hash: invalid output buffer");
     }
+    eng_->require_whole_state();  // position 0 reads no logits, so ask here
     int n = 0;
     const int32_t pos = eng_->position();
     out[n++] = static_cast<uint64_t>(pos);

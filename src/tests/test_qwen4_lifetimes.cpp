@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 the YASAKANI authors
 // Host ASan/LSan lifecycle, fault-injection, and ABI v2 test for EngineQwen4 (NO libcudart).
+#define YSKN_Q4_BUILD  // the C ABI is defined in this binary, not imported (Windows)
 #include "mock_cuda_runtime.hpp"
 #include "engine_qwen4.hpp"
 #include "q4_logit_readout.hpp"
+#include "qwen4_capi.cpp"  // the Qwen4 C ABI, compiled into this test binary
 #include "yskn_v2_abi.h"
 #include <nlohmann/json.hpp>
 
@@ -241,6 +243,116 @@ void test_graphs_and_v2_abi(const std::filesystem::path& dir) {
   std::puts("Qwen4: graph capture faults, 2-phase verify/commit, and v2 C ABI passed");
 }
 
+// One GDN layer with its LNORD experts in host RAM: enough for a large prefill block.
+void write_host_layer_model_dir(const std::filesystem::path& dir) {
+  std::filesystem::create_directories(dir);
+  Q4Writer w;
+  w.meta = {
+      {"hidden_size", 64},
+      {"num_layers", 1},
+      {"vocab_size", 128},
+      {"hc_count", 4},
+      {"hc_lowrank", 16},
+      {"rms_norm_eps", 1e-6},
+      {"rope_theta", 10000000.0},
+      {"ple_layer", -1},
+      {"layer_types", json::array({0})},
+  };
+  auto bf16 = [&](const std::string& name) { w.add_tensor(name, yskn_q4::DT_BF16, {4, 4}, 32); };
+  auto f32 = [&](const std::string& name) { w.add_tensor(name, yskn_q4::DT_F32, {4}, 16); };
+  bf16("embed");
+  bf16("lm_head");
+  f32("final_hc.norm");
+  bf16("final_hc.down");
+  bf16("final_hc.up");
+  for (const char* n : {"attn_hc.down", "attn_hc.inj", "attn_hc.up", "mlp_hc.down", "mlp_hc.inj", "mlp_hc.up",
+                        "gdn.qkvz", "gdn.ab", "gdn.out", "moe.router", "sh.gu", "sh.down"}) {
+    bf16(std::string("L0.") + n);
+  }
+  for (const char* n : {"attn_hc.norm", "mlp_hc.norm", "gdn.conv1d", "gdn.A_log", "gdn.dt_bias", "gdn.norm", "sh.gate"}) {
+    f32(std::string("L0.") + n);
+  }
+  w.add_tensor("lnord.lut8_k8", yskn_q4::DT_U8, {4096}, 8192u);
+  for (const char* n : {"L0.moe.w13", "L0.moe.w2"}) {
+    w.add_tensor(std::string(n) + ".lno", yskn_q4::DT_LNORD_K8, {4, 4}, 16);
+    w.add_tensor(std::string(n) + ".sc", yskn_q4::DT_F16, {4}, 8);
+  }
+  w.write((dir / "model.yq4").string());
+  write_ple8((dir / "model.ple8").string());
+}
+
+void require_unusable(int32_t rc, int32_t code, const char* err, const char* what) {
+  require(rc == code && std::strstr(err, "the conversation state is unusable") && std::strstr(err, "reset()"), what);
+}
+
+// After a block fails half done, truncate reports the unusable state and does not blame new_pos.
+void test_half_done_block(const std::filesystem::path& dir) {
+  const std::string yq4 = (dir / "model.yq4").string();
+  const std::string ple = (dir / "model.ple8").string();
+  const std::vector<int32_t> ids(1025, 1);  // the shortest prompt that forms a block
+  int32_t next = 0;
+  reset();
+  yskn_mock_cuda::set_env("YSKN_Q4_HOST_EXPERT_LAYERS", "1");
+
+  yskn_q4_create_params q4{};
+  q4.struct_size = sizeof(q4);
+  q4.yq4_path = yq4.c_str();
+  q4.ple_path = ple.c_str();
+  q4.max_ctx = 2048;
+  q4.ple_mode = 3;
+  yskn_q4_engine* e = yskn_q4_create(&q4);
+  require(e != nullptr, "yskn_q4_create(host layer model) failed");
+  // Whole state: truncate answers as it always did.
+  require(yskn_q4_prefill(e, ids.data(), 4, &next) == YSKN_Q4_OK && yskn_q4_position(e) == 4, "short prefill failed");
+  for (int32_t pos : {-1, 5}) {
+    require(yskn_q4_truncate(e, pos) == YSKN_Q4_ERR_INVALID_ARG &&
+                std::strcmp(yskn_q4_last_error(), "Invalid new_pos for yskn_q4_truncate") == 0,
+            "truncate out of range changed");
+  }
+  require(yskn_q4_truncate(e, 4) == YSKN_Q4_OK && yskn_q4_position(e) == 4, "truncate(position) changed");
+  require(yskn_q4_truncate(e, 0) == YSKN_Q4_OK && yskn_q4_position(e) == 0, "truncate(0) changed");
+
+  require(yskn_q4_prefill(e, ids.data(), int32_t(ids.size()), &next) != YSKN_Q4_OK &&
+              std::strstr(yskn_q4_last_error(), "injected prefill block failure"),
+          "the block fault was not injected");
+  require(yskn_q4_position(e) == YSKN_Q4_ERR_INTERNAL, "a half-done block still reports a position");
+  for (int32_t pos : {0, 1, -1}) {
+    const int32_t rc = yskn_q4_truncate(e, pos);
+    require_unusable(rc, YSKN_Q4_ERR_INTERNAL, yskn_q4_last_error(), "q4 truncate blamed the argument");
+    require(yskn_q4_position(e) == YSKN_Q4_ERR_INTERNAL, "q4 truncate recovered a half-done state");
+  }
+  require(yskn_q4_reset(e) == YSKN_Q4_OK && yskn_q4_position(e) == 0, "reset did not recover");
+  require(yskn_q4_truncate(e, 0) == YSKN_Q4_OK, "truncate(0) after reset failed");
+  watch_teardown();
+  yskn_q4_free(e);
+  reset();
+
+  yskn_v2_open_params params{};
+  params.struct_size = sizeof(params);
+  params.max_ctx = 2048;
+  yskn_v2_engine* h = yskn_v2_open(dir.string().c_str(), &params);
+  require(h != nullptr, "yskn_v2_open(host layer model) failed");
+  require(yskn_v2_truncate(h, 1) == YSKN_V2_ERR_INVALID_ARG &&
+              std::strstr(yskn_v2_last_error(), "truncate: new_pos out of range"),
+          "v2 truncate out of range changed");
+  require(yskn_v2_truncate(h, 0) == YSKN_V2_OK, "v2 truncate(0) changed");
+  require(yskn_v2_prefill(h, ids.data(), int32_t(ids.size()), &next) != YSKN_V2_OK &&
+              std::strstr(yskn_v2_last_error(), "injected prefill block failure"),
+          "the v2 block fault was not injected");
+  require(yskn_v2_position(h) == YSKN_V2_ERR_BACKEND, "a half-done block still reports a v2 position");
+  for (int32_t pos : {0, 1, -1}) {
+    const int32_t rc = yskn_v2_truncate(h, pos);
+    require_unusable(rc, YSKN_V2_ERR_BACKEND, yskn_v2_last_error(), "v2 truncate blamed the argument");
+    require(yskn_v2_position(h) == YSKN_V2_ERR_BACKEND, "v2 truncate recovered a half-done state");
+  }
+  require(yskn_v2_reset(h) == YSKN_V2_OK && yskn_v2_position(h) == 0, "v2 reset did not recover");
+  watch_teardown();
+  yskn_v2_close(h);
+  reset();
+  yskn_mock_cuda::set_env("YSKN_Q4_HOST_EXPERT_LAYERS", nullptr);
+  std::puts("Qwen4: truncate after a half-done prefill block reports the unusable state");
+}
+
 }  // namespace
 
 // No-op stubs for Qwen4 CUDA kernel / subsystem TUs (ZERO .cu files / ZERO libcudart).
@@ -384,16 +496,23 @@ int main() {
   yskn_mock_cuda::error_cb = yskn_v2_last_error;
   // EngineQwen4 intentionally catches pinned PLE cudaHostAlloc OOM and falls back to NVMe mmap.
   yskn_mock_cuda::fail_drains = false;
+  // Both are read once per process. Only a model with host expert layers forms a block; its first two blocks fail.
+  yskn_mock_cuda::set_env("YSKN_Q4_PF_BLOCK", "1024");
+  yskn_mock_cuda::set_env("YSKN_Q4_PF_BLOCK_FAULT", "2");
+  yskn_mock_cuda::set_env("YSKN_Q4_HOST_EXPERT_LAYERS", nullptr);
   const auto build_dir = std::filesystem::current_path();
   const auto fixture_dir = yskn_mock_cuda::make_temp_dir("qwen4-fixtures");
   const auto dir_bf16 = fixture_dir / "q4_bf16";
   const auto dir_lno = fixture_dir / "q4_lnord";
   write_model_dir(dir_bf16, /*use_lnord_head=*/false);
   write_model_dir(dir_lno, /*use_lnord_head=*/true);
+  const auto dir_host = fixture_dir / "q4_host_layer";
+  write_host_layer_model_dir(dir_host);
 
   test_open_and_faults(dir_bf16);
   test_open_and_faults(dir_lno);
   test_graphs_and_v2_abi(dir_bf16);
+  test_half_done_block(dir_host);
 
   std::filesystem::current_path(build_dir);
   std::filesystem::remove_all(fixture_dir);

@@ -1383,6 +1383,35 @@ class TestCAbiAndNativeWrapper(unittest.TestCase):
             qnat.Qwen4NativeLib(cdll=_IncompleteDll())
         self.assertIn("yskn_q4_create", str(ctx2.exception))
 
+    def test_half_done_state_position_raises_and_recovery_still_resets(self):
+        m = MockQwen4CDll(script=[100])
+        lib = qnat.Qwen4NativeLib(cdll=m)
+        unusable = b"The conversation state is unusable; call yskn_q4_reset"
+        with qnat.Qwen4Engine("m.yq4", "p.ple4", max_ctx=4096, lib=lib) as eng:
+            eng.prefill([1, 2, 3])
+            self.assertEqual(eng.position(), 3)
+            state, = m._instances.values()
+
+            # The native position is negative after a half-done block: position() raises and changes nothing.
+            state.pos = qnat.STATUS_ERR_INTERNAL
+            m._set_err(unusable)
+            resets = m.stats["reset"]
+            with self.assertRaisesRegex(qnat.Qwen4Error, r"yskn_q4_position failed \(code -10\).*state is unusable") as ctx:
+                eng.position()
+            self.assertEqual(ctx.exception.status, qnat.STATUS_ERR_INTERNAL)
+            self.assertEqual((eng.fed_ids, m.stats["reset"]), ((1, 2, 3), resets))
+            self.assertFalse(eng.keep_after_disconnect())
+            eng.reset()
+            self.assertEqual(eng.position(), 0)
+
+            # A prefill that fails half done still resets the engine and reports its own error.
+            state.pos = qnat.STATUS_ERR_INTERNAL
+            m.fail_prefill_code = qnat.STATUS_ERR_INTERNAL
+            resets = m.stats["reset"]
+            with self.assertRaisesRegex(qnat.Qwen4Error, r"yskn_q4_prefill failed \(code -10\)"):
+                eng.prefill([4, 5])
+            self.assertEqual((eng.position(), eng.fed_ids, m.stats["reset"]), (0, (), resets + 1))
+
     def test_v063_c2_c3_h4_native_ple_mmap_desync_cancel_livelock_and_init_cleanup(self):
         # 1. C-2: ple_mode="mmap" passes PLE_MMAP (3) cleanly through C ABI
         m = MockQwen4CDll(script=[100, 200, 300, qtok.IM_END_ID], draft_chunk=2)

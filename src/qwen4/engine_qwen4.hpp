@@ -1437,6 +1437,7 @@ struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_e
 #include "q4_steer.hpp"
 #include "q4_vision.hpp"
 #include "q4_loop.hpp"
+#include "q4_prefill_chunk.hpp"
 #include "q4_state_blob.hpp"
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #include "q4_kv_vmm.hpp"
@@ -1632,6 +1633,9 @@ class EngineQwen4 {
                              std::vector<LayerChecksum>* out_chk = nullptr);
 
   void reset();
+  // Throws while a half-done large prefill block has left the state unusable (until reset() or state_restore).
+  // Every operation that uses, extends or saves the state calls it.
+  void require_whole_state() const { pf_require_whole_state(pf_half_block_); }
   void truncate_history(int new_pos);
   bool truncate(int32_t new_pos);
   int32_t prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk = nullptr,
@@ -1696,7 +1700,8 @@ class EngineQwen4 {
   size_t kv_mapped_bytes() const;
   void set_kv_limit(int limit);
   void reserve_kv(int end);
-  int position() const { return pos_; }
+  // -1 while a half-done prefill block has left the state unusable: there is no position to report.
+  int position() const { return pf_half_block_ ? -1 : pos_; }
   bool kv_is_rotg4() const { return use_rotg4_; }
   bool has_dflash2() const { return dflash_ != nullptr; }
   bool is_lnord() const { return has_lnord_; }
@@ -1773,7 +1778,8 @@ class EngineQwen4 {
                       const int32_t* d_vis_pos_idx = nullptr, int n_vis_toks = 0,
                       bool lm_argmax_only = false,
                       bool allow_sh_overlap = true,
-                      bool prefill_qsa = false);
+                      bool prefill_qsa = false,
+                      int stop_layer = -1);
   Q4QsaRingSnapshot qsa_ring_snapshot(size_t qsa_idx) const;
   void ensure_verify_buffers();
   void verify_stage_m8_impl(const int32_t* tokens, int32_t n,
@@ -1886,8 +1892,19 @@ class EngineQwen4 {
   // YSKN_Q4_HOST_EXPERT_LAYERS=N: routed-expert codes (w13_lno / w2_lno) of the last N MoE layers live in pinned,
   // mapped host RAM (one cudaHostAlloc per tensor) and the kernels read them over PCIe (zero-copy).  0 = all in VRAM.
   int host_expert_layers_ = 0;
+  // Stage B (YSKN_Q4_PF_BLOCK): host array of pos0 values for the block path's queued d_pos0_ copies,
+  // so a copy never reads a pos_ that the scoped guard has already moved; the layer whose codes are
+  // in the staging buffer (stage once per block), and whether a host layer is running in a block.
+  std::vector<int32_t> pf_pos0_h_;
+  int pf_staged_layer_ = -1;
+  int pf_block_rows_ = 0;  // rows of d_H_ reserved for blocks; 0 = blocks off
+  bool pf_block_host_run_ = false;
+  bool pf_half_block_ = false;  // S11: a block failed after changing the state
   Q4XCache xcache_{};  // experimental VRAM expert cache (YSKN_Q4_EXPERT_CACHE_SLOTS), zero = off
   size_t host_expert_bytes_ = 0;
+  // YSKN_Q4_PF_STAGE_HOST=1 (Stage A): one VRAM staging buffer, its own allocation, sized for the largest host
+  // LNORD layer; refilled per 512-token prefill chunk so the routed MoE reads VRAM instead of pinned host RAM.
+  uint4* pf_stage_buf_ = nullptr;
   // Owns the pinned blocks: a member's destructor also runs when the constructor throws half-way through the load.
   struct HostPinnedBlocks {
     std::vector<void*> p;

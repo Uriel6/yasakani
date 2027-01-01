@@ -459,6 +459,41 @@ The logits' SHA-256 matched with the variable unset, `host`, `1` and an invalid 
 on the RTX 3090 with everything in VRAM and on the RTX 3060 with 15 layers in host RAM (with and without the expert cache)
 and with 8 layers in host RAM. Not tested: Windows, HIP (unchanged), other cards, sm_89 / sm_120.
 
+#### Experimental: large prefill blocks staging host experts (`YSKN_Q4_PF_STAGE_HOST`)
+
+Stage A of large prefill blocks: with `YSKN_Q4_PF_STAGE_HOST=1` and layers whose experts are in host RAM
+(`--host-expert-layers` / `YSKN_Q4_HOST_EXPERT_LAYERS`), each prefill chunk of exactly 512 tokens copies the
+layer's whole routed-expert codes (W13 and W2) once into one VRAM staging buffer, and that chunk's routed MoE
+reads the buffer instead of pinned host RAM. Decode, verify blocks, shorter chunks, the `--loop` adapter and HIP
+keep today's path. The variable is read once; set it before starting the process. Unset, `0` or any other value
+leaves today's launches, allocations and output unchanged. CUDA only.
+
+The buffer is its own allocation, sized for the largest host layer; its size is printed at load. With
+`YSKN_Q4_PROF_PREFILL=1` the prefill breakdown reports the GPU time of the staging copies (`pf.stage_copy`)
+and the bytes copied per prefill. Stage A output is expected to be bit-identical with the variable on and off;
+`bench/qwen4_qualification/prefill_stage.py` compares the logits SHA-256 and the greedy tokens in separate
+processes (the variable is read once per process). Alone it is a building block: use `YSKN_Q4_PF_BLOCK` for speed.
+
+#### Experimental: large prefill blocks (`YSKN_Q4_PF_BLOCK`)
+
+`YSKN_Q4_PF_BLOCK=1024`, `2048` or `4096` reads long prompts in blocks when some layers keep their experts in host
+RAM. The layers in VRAM run in 512-token chunks as usual; then each host layer is copied to VRAM once and
+processes all the chunks of the block. Blocks need at least 1025 new tokens, and the last chunk of a prompt always
+takes the usual path. A cancelled request stops at the end of the current block. Read once; any other value is off.
+
+Whether blocks can ever form is decided at load: host layers, all of them LNORD and without the PLE layer,
+`--loop` off, no drafter requested, `YSKN_Q4_GDN_ALIGN_TAIL` off, not HIP. Only then is extra VRAM reserved: at
+4096, 112 MiB plus one buffer the size of a host layer's experts (shared with `YSKN_Q4_PF_STAGE_HOST`). A drafter
+loaded later turns blocks off. A prompt with images is read without blocks; text appended after it can use them.
+
+If a block fails half done, the engine refuses every operation that uses, extends or saves the conversation (prompt
+reads, decoding, verify, truncate, state save, logits) with an error that says so, until it is reset or a full saved
+state is restored. This holds for the C ABI and the v2 API; the Python engine resets itself after a failed prefill.
+
+The output is meant to be bit-identical to the default order; `bench/qwen4_qualification/prefill_block.py` compares
+both (it needs `YSKN_Q4_HOST_EXPERT_LAYERS`). Measured on an RTX 3080 Ti (Linux) with 16 host layers and 512 cache slots: 32768 tokens
+in 10.6 s instead of 14.9 s, 4100 in 1.16 s instead of 1.71 s, with 336 MiB more VRAM and identical output.
+
 ## The server
 
 ```bat
