@@ -50,6 +50,7 @@ class ChatParams:
     parallel_tool_calls: bool = True           # False: stop after emitting the first valid tool call
     min_answer_tokens: int = 0
     include_generation_details: bool = False
+    steer: Optional[str] = None                # the steering profile of this request (None: the server's own steering)
 
 
 @dataclass

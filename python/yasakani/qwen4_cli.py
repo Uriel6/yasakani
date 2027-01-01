@@ -516,7 +516,7 @@ def _is_vram_load_oom(ex: Exception) -> bool:
 
 def open_stack(args, *, warm: bool = True):
     from . import qwen4_gpu_plan as qplan
-    from .qwen4_native import DRAFT_NONE, Qwen4Engine, Qwen4Error, Qwen4NativeLib
+    from .qwen4_native import DRAFT_NONE, HIDDEN_SIZE, NUM_LAYERS, Qwen4Engine, Qwen4Error, Qwen4NativeLib
     from .qwen4_runner import Qwen4Runner, qwen4_loop_env_scope
     from .qwen4_tokenizer import Qwen4ChatFormatter
 
@@ -577,6 +577,16 @@ def open_stack(args, *, warm: bool = True):
             if not Qwen4NativeLib(getattr(args, "dll", None)).supports_steer:
                 raise YasakaniError("this Qwen4 engine library does not support directional steering (yskn_q4_add_steer)")
     args.steer_specs = steer_specs
+    args.steer_profiles = c.steer_profiles_from_env() if cmd == "serve" else {}
+    from .qwen4_tokenizer import committed_turns_enabled
+    if args.steer_profiles and committed_turns_enabled():
+        raise YasakaniError("YASAKANI_STEER_PROFILES cannot be combined with YSKN_COMMITTED_TURNS_MODE: the recorded turns do not "
+                            "know the steering that wrote them")
+    for profile_specs in args.steer_profiles.values():
+        # They load on first use, so a file of another size has to be found here.
+        c.validate_steer_specs(profile_specs, hidden_size=HIDDEN_SIZE, num_layers=NUM_LAYERS)
+    if args.steer_profiles and not Qwen4NativeLib(getattr(args, "dll", None)).supports_steer:
+        raise YasakaniError("this Qwen4 engine library does not support directional steering (yskn_q4_add_steer)")
 
     tok_root = root
     if not (root / "tiktoken.model").is_file() and info.get("tokenizer") is not None:
@@ -1096,6 +1106,9 @@ def cmd_serve(args) -> int:
         info, eng, _fmt, runner, cur_plan = _resolve("_qwen4_open_stack", open_stack)(args, warm=not args.no_warmup)
         cur_cfg.model_id = info["model_id"]
         cur_cfg.steer_specs = tuple(getattr(args, "steer_specs", ()) or ())
+        cur_cfg.steer_profiles = dict(getattr(args, "steer_profiles", None) or {})
+        if cur_cfg.steer_profiles:
+            h.say("steer:   profiles a request may choose: %s" % ", ".join(sorted(cur_cfg.steer_profiles)))
         li = getattr(args, "loop_info", None) or {}
         note = setup_conv_cache(eng, conv_cache_mib, loop_passes=int(li.get("passes", 1)))
         if note and (conv_explicit or getattr(eng, "conv_cache", None) is not None):

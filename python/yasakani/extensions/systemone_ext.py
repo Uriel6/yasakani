@@ -8,6 +8,7 @@ from typing import Any, Tuple
 
 from .. import clairic, systemone
 from ..chat import RequestError, Usage
+from ..steer import SteerError
 from . import ExtensionContext
 
 ROUTES: Tuple[str, ...] = ("/v1/systemone", "/v1/clairic", "/v1/extract")
@@ -70,6 +71,7 @@ class SystemOneExtension:
                 return True
             try:
                 with state.gen_lock:
+                    state.select_steer()
                     if path == "/v1/systemone":
                         score = systemone.run_clef if cfg.decisions_only else systemone.run_systemone
                         result = score(runner, body, model_id=cfg.model_id)
@@ -87,6 +89,9 @@ class SystemOneExtension:
                 code = getattr(ex, "status_code", 400)
                 kind = "not_found_error" if code == 404 else "invalid_request_error"
                 handler._error(code, str(ex), kind, err_code=getattr(ex, "code", None), headers=req_headers)
+                return True
+            except SteerError as ex:                             # nothing ran: the engine needs no reset
+                handler._error(500, str(ex), "server_error", headers=req_headers)
                 return True
             except Exception as ex:                              # noqa: BLE001
                 _rst = getattr(getattr(runner, "engine", None), "reset", None)

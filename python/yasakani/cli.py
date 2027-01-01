@@ -27,7 +27,7 @@ from . import widecheck
 from ._native import NativeLib, YasakaniError, find_library, library_loaded, pci_bus_order
 from .env_config import get_env
 from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, is_qwen4_folder, lib_has_hf_inkling2, lib_has_loop, load_qwen4_suppress_tokens, suppress_fingerprint  # noqa: F401
-from .steer import parse_steer_spec, steer_specs_from_args, validate_steer_specs  # noqa: F401
+from .steer import parse_steer_spec, steer_profiles_from_env, steer_specs_from_args, validate_steer_specs  # noqa: F401
 from .selfcheck import FORMAT as SELFCHECK_FORMAT
 from .selfcheck import cases as _selfcheck_cases, ids_sha as _ids_sha, run as _selfcheck_run    # noqa: F401  (names of 0.1.3: bench scripts use them)
 
@@ -339,7 +339,9 @@ def _add_steer_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--steer", action="append", default=None, metavar="SPEC",
                     help="directional steering file and optional overrides FILE[:scale=S,attn=A,ffn=F,norm=0|1] "
                          "(repeatable, stacked in order; or $YASAKANI_STEER separated by ';').  Supports steer_v1 "
-                         ".safetensors and raw .f32 [num_layers, hidden_size] on Qwen4-35B-A3B")
+                         ".safetensors and raw .f32 [num_layers, hidden_size] on Qwen4-35B-A3B.  With `yasakani serve`, "
+                         "$YASAKANI_STEER_PROFILES (NAME=SPEC separated by ';') adds profiles a request may choose by name "
+                         "in its steer field")
 
 
 def _add_wide_args(sp: argparse.ArgumentParser) -> None:
