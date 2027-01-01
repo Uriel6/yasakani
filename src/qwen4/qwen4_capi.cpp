@@ -416,6 +416,11 @@ YSKN_Q4_API int32_t yskn_q4_cancel(yskn_q4_engine* e) {
 YSKN_Q4_API int32_t yskn_q4_truncate(yskn_q4_engine* e, int32_t new_pos) {
   clear_err();
   if (!e || !e->eng) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Null engine handle");
+  try {
+    e->eng->require_whole_state();  // position() is negative then: report that, not a bad new_pos
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
   if (new_pos < 0 || new_pos > e->eng->position()) {
     return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid new_pos for yskn_q4_truncate");
   }

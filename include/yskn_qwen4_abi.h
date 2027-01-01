@@ -243,6 +243,9 @@ YSKN_Q4_API int32_t         yskn_q4_ple_mode(const yskn_q4_engine* e);
 
 /* ---- Auxiliary inspection, cancellation & optional rollback/sampling exports ------------------------------------ */
 
+/* Committed tokens (0 for a NULL engine).  A negative value is a `yskn_q4_status`, not a position: after a large prefill
+   block (`YSKN_Q4_PF_BLOCK`) fails half done it returns `YSKN_Q4_ERR_INTERNAL`, and `yskn_q4_truncate` reports the same
+   code for any `new_pos`, until `yskn_q4_reset` or a full saved state is restored. */
 YSKN_Q4_API int32_t         yskn_q4_position(const yskn_q4_engine* e);
 YSKN_Q4_API int32_t         yskn_q4_vocab_size(const yskn_q4_engine* e);
 YSKN_Q4_API int32_t         yskn_q4_info_get(const yskn_q4_engine* e, yskn_q4_info* out_info);

@@ -1443,10 +1443,14 @@ class Qwen4Engine:
         return tuple(self._fed_ids)
 
     def position(self) -> int:
+        """Tokens held by the engine. Raises :class:`Qwen4Error` when the native state is unusable; ``reset`` recovers."""
         with self._lock:
             self._need_open()
             if "yskn_q4_position" in self._f:
-                return int(self._f["yskn_q4_position"](self._handle))
+                pos = int(self._f["yskn_q4_position"](self._handle))
+                if pos < 0:
+                    self._check(pos, "yskn_q4_position")
+                return pos
             return len(self._fed_ids)
 
     def _reset_locked(self) -> None:

@@ -71,6 +71,25 @@ static_assert(pf_block_subchunks(4097, 1025, false, false, false, false, false, 
 static_assert(pf_block_subchunks(4097, 8192, false, false, false, false, false, 10, true, false, false) == 0);
 static_assert(pf_block_subchunks(4097, -1024, false, false, false, false, false, 10, true, false, false) == 0);
 
+// Only the plain decimal sizes name a block; a sign, a space, a leading zero or anything else is off.
+using yskn_q4::pf_block_parse;
+static_assert(pf_block_parse("1024") == 1024);
+static_assert(pf_block_parse("2048") == 2048);
+static_assert(pf_block_parse("4096") == 4096);
+static_assert(pf_block_parse("02048") == 0);
+static_assert(pf_block_parse("+2048") == 0);
+static_assert(pf_block_parse("-2048") == 0);
+static_assert(pf_block_parse(" 2048") == 0);
+static_assert(pf_block_parse("2048 ") == 0);
+static_assert(pf_block_parse("2048.0") == 0);
+static_assert(pf_block_parse("0x800") == 0);
+static_assert(pf_block_parse("20480") == 0);
+static_assert(pf_block_parse("512") == 0);
+static_assert(pf_block_parse("8192") == 0);
+static_assert(pf_block_parse("0") == 0);
+static_assert(pf_block_parse("") == 0);
+static_assert(pf_block_parse("yes") == 0);
+
 // S10: rows of d_H_ reserved at load.  0 whenever blocks can never form, so no extra memory is reserved.
 using yskn_q4::pf_block_rows;
 //                          block, loop, drafter, aligned, host layers, all LNORD, PLE among them

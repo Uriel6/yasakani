@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 namespace yskn_q4 {
 // Qualification only. Read once per process, like YSKN_Q4_PLE_PIPELINE.
@@ -73,6 +74,12 @@ constexpr size_t pf_stage_buffer_bytes(const size_t* layer_bytes, int n_layers) 
   return m;
 }
 
+// The block size YSKN_Q4_PF_BLOCK names: the plain decimal 1024, 2048 or 4096 (S9), without a sign, spaces or leading
+// zeros. Any other value is off (0).
+constexpr int pf_block_parse(std::string_view v) {
+  return v == "1024" ? 1024 : v == "2048" ? 2048 : v == "4096" ? 4096 : 0;
+}
+
 // Stage B (YSKN_Q4_PF_BLOCK=N): large prefill blocks for host-resident experts. Only N = 1024, 2048 or
 // 4096 form a block of N/512 full 512-token sub-chunks; anything else is off (S9). Read once per
 // process, like the stage A one. HIP keeps today's path.
@@ -82,12 +89,7 @@ inline int pf_block_size() {
 #else
   static const int size = [] {
     const char* v = std::getenv("YSKN_Q4_PF_BLOCK");
-    if (!v) return 0;
-    char* end = nullptr;
-    const long n = std::strtol(v, &end, 10);
-    if (end == v || *end != '\0') return 0;              // not one whole decimal number
-    if (n != 1024 && n != 2048 && n != 4096) return 0;  // only these sizes form a block (S9)
-    return static_cast<int>(n);
+    return v ? pf_block_parse(v) : 0;
   }();
   return size;
 #endif

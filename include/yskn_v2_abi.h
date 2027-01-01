@@ -97,6 +97,8 @@ YSKN_V2_API void            yskn_v2_close(yskn_v2_engine* e);
 YSKN_V2_API uint64_t        yskn_v2_caps(const yskn_v2_engine* e);
 YSKN_V2_API int32_t         yskn_v2_get_info(const yskn_v2_engine* e, yskn_v2_info* out);
 YSKN_V2_API int32_t         yskn_v2_reset(yskn_v2_engine* e);
+/* Committed tokens.  A negative value is a `yskn_v2_status`, not a position: `YSKN_V2_ERR_INVALID_ARG` for a NULL engine,
+   `YSKN_V2_ERR_BACKEND` when the conversation state is unusable (reset it). */
 YSKN_V2_API int32_t         yskn_v2_position(const yskn_v2_engine* e);
 YSKN_V2_API int32_t         yskn_v2_cancel(yskn_v2_engine* e);
 YSKN_V2_API int32_t         yskn_v2_set_opt(yskn_v2_engine* e, int32_t key, int32_t value);
