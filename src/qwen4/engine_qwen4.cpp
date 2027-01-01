@@ -1279,6 +1279,22 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     // (256 per layer) would never be used.
     c.S = std::min(std::max(16, std::atoi(xs)), c.M * 256);
     c.L0 = L_ - c.M;
+    // Experimental: YSKN_Q4_EXPERT_CACHE_MAX_SLOTS=N reserves addresses for N slots and backs only the first S;
+    // resize_expert_cache changes how many between requests. c.S is then the larger of N and the loaded slots, so
+    // captured graphs stay valid.
+    int xc_active = c.S;
+    bool xc_elastic = false;
+    if (const char* xm = std::getenv("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS"); xm && *xm && std::strcmp(xm, "0")) {
+      char* end = nullptr;
+      const long n = std::strtol(xm, &end, 10);
+      if (*end || n < 16 || n > 65536) throw std::invalid_argument("Invalid YSKN_Q4_EXPERT_CACHE_MAX_SLOTS: 0 or 16..65536");
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+      c.S = std::max(c.S, int(std::min<long>(n, c.M * 256)));
+      xc_elastic = true;
+#else
+      throw std::runtime_error("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS requires CUDA");
+#endif
+    }
     std::vector<const uint4*> h_b13(c.M), h_b2(c.M);
     std::vector<unsigned long long> h_n13(c.M), h_n2(c.M);
     for (int l = 0; l < c.M; ++l) {
@@ -1292,13 +1308,25 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       c.slot13 = std::max(c.slot13, h_n13[l]);
       c.slot2 = std::max(c.slot2, h_n2[l]);
     }
-    const size_t pool_bytes = size_t(c.S) * size_t(c.slot13 + c.slot2) * 16;
+    const size_t pool_bytes = size_t(xc_active) * size_t(c.slot13 + c.slot2) * 16;
     try {
-      c.pool13 = static_cast<uint4*>(alloc_gpu(size_t(c.S) * c.slot13 * 16));
-      c.pool2 = static_cast<uint4*>(alloc_gpu(size_t(c.S) * c.slot2 * 16));
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+      if (xc_elastic) {
+        int dev = 0;
+        ck(cudaGetDevice(&dev), "cudaGetDevice");
+        xc_tables_ = std::make_unique<XcTables>();
+        xc_pools_ = std::make_unique<Q4ElasticPools<Q4KvDevice>>(
+            c.S, std::vector<size_t>{size_t(c.slot13) * 16, size_t(c.slot2) * 16}, Q4KvDevice(dev));
+        xc_pools_->resize(xc_active);
+        c.pool13 = static_cast<uint4*>(xc_pools_->base(0));
+        c.pool2 = static_cast<uint4*>(xc_pools_->base(1));
+      }
+#endif
+      if (!xc_elastic) c.pool13 = static_cast<uint4*>(alloc_gpu(size_t(c.S) * c.slot13 * 16));
+      if (!xc_elastic) c.pool2 = static_cast<uint4*>(alloc_gpu(size_t(c.S) * c.slot2 * 16));
     } catch (const std::runtime_error& ex) {
       // Keeps the original text (a load out of device memory is recognised by it) and names what did not fit.
-      throw std::runtime_error(std::string(ex.what()) + " (expert cache: " + std::to_string(c.S) + " slots need " +
+      throw std::runtime_error(std::string(ex.what()) + " (expert cache: " + std::to_string(xc_active) + " slots need " +
                                std::to_string(pool_bytes >> 20) + " MiB of VRAM; use fewer slots or more host expert layers)");
     }
     c.map = static_cast<int32_t*>(alloc_gpu(size_t(c.M) * 256 * sizeof(int32_t)));
@@ -1327,7 +1355,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     ck(cudaMemset(c.owner, 0xFF, size_t(c.S) * sizeof(int32_t)), "xcache owner");
     {
       // Unused slots start at clock0 (the oldest possible), so they are taken before any used slot.
+      // Slots without backing hold the newest stamp instead, so they are never taken (q4_xcache_drop_tail).
       std::vector<unsigned long long> h_stamp(size_t(c.S), clock0);
+      std::fill(h_stamp.begin() + xc_active, h_stamp.end(), ~0ull);
       ck(cudaMemcpy(c.stamp, h_stamp.data(), h_stamp.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache stamp");
     }
     ck(cudaMemcpy(c.clock, &clock0, sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache clock");
@@ -1345,6 +1375,12 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     c.base2 = b2;
     c.n13 = n13;
     c.n2 = n2;
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    if (xc_elastic) {
+      void* const written[] = {c.map, c.owner, c.stamp, e13, e2};
+      std::copy(std::begin(written), std::end(written), xc_tables_->dst);
+    }
+#endif
     // Experimental: YSKN_Q4_EXPERT_CACHE_PREFILL=1 also lets the T > 1 kernels read the experts that are in a slot (read only).
     bool xc_prefill = false;
     if (const char* xp = std::getenv("YSKN_Q4_EXPERT_CACHE_PREFILL"); xp && std::atoi(xp) > 0) xc_prefill = true;
@@ -1360,8 +1396,15 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     xcache_ = c;
     // Experimental: YSKN_Q4_EXPERT_CACHE_VERIFY=1 lets verify rounds of 2..4 rows resolve and fill the slots, as plain decode does.
     if (const char* xv = std::getenv("YSKN_Q4_EXPERT_CACHE_VERIFY"); xv && std::atoi(xv) > 0) xcache_verify_fill_ = true;
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    if (xc_elastic) {
+      xc_host13_ = std::move(h_e13);
+      xc_host2_ = std::move(h_e2);
+      std::printf("[EngineQwen4] expert cache is resizable up to %d slots\n", c.S);
+    }
+#endif
     std::printf("[EngineQwen4] expert cache: %d slots (%.1f MiB VRAM) for the last %d host layers (%d..%d), %s%s\n",
-                c.S, double(pool_bytes) / 1048576.0, c.M, c.L0, L_ - 1,
+                xc_active, double(pool_bytes) / 1048576.0, c.M, c.L0, L_ - 1,
                 xc_prefill ? "decode fills, prompt reads use the slots" : "decode only", c.check ? ", invariant check ON" : "");
     std::fflush(stdout);
   }
@@ -1595,9 +1638,7 @@ EngineQwen4::~EngineQwen4() {
 void EngineQwen4::release_resources() noexcept {
   // Unconditionally drain in-flight kernels/DMAs on both CUDA and HIP BEFORE destroying graphs
   // or freeing any device/pinned buffers (prevents ~EngineQwen4() stream race!).
-  if (st_) {
-    (void)cudaStreamSynchronize(st_);
-  }
+  const bool drained = !st_ || cudaStreamSynchronize(st_) == cudaSuccess;
   if (st_ple_) {
     (void)cudaStreamSynchronize(st_ple_);
   }
@@ -1606,6 +1647,19 @@ void EngineQwen4::release_resources() noexcept {
   destroy_graph();
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
   kv_pages_.reset();
+  if (!drained && xc_pools_ && xc_tables_->dst[0]) {  // without tables the load failed: nothing uses the slots yet
+    // Table writes of a resize may still be queued: keep the slots and both sides of those writes for good.
+    static std::atomic<XcTables*> kept{nullptr};
+    XcTables* t = xc_tables_.release();
+    for (void*& p : gpu_allocs_)
+      if (std::find(std::begin(t->dst), std::end(t->dst), p) != std::end(t->dst)) p = nullptr;
+    t->pools = std::move(xc_pools_);
+    t->next = kept.load();
+    while (!kept.compare_exchange_weak(t->next, t)) {
+    }
+    std::fprintf(stderr, "[EngineQwen4] the GPU did not confirm its work at close; the expert cache stays allocated\n");
+  }
+  xc_pools_.reset();
 #endif
   free_ckpt_slots();
   steer_.clear();
@@ -1759,6 +1813,107 @@ void EngineQwen4::set_kv_limit(int limit) {
 
 void EngineQwen4::trim_kv() {
   if (dynamic_kv()) set_kv_limit(kv_limit_);
+}
+
+bool EngineQwen4::elastic_expert_cache() const {
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  return bool(xc_pools_);
+#else
+  return false;
+#endif
+}
+
+int EngineQwen4::expert_cache_slots() const {
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  if (xc_pools_) return xc_pools_->slots();
+#endif
+  return xcache_.S;
+}
+
+size_t EngineQwen4::expert_cache_mapped_bytes() const {
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  if (xc_pools_) return xc_pools_->bytes();  // a fixed cache is part of vram_alloc_
+#endif
+  return 0;
+}
+
+void EngineQwen4::resize_expert_cache(int slots) {
+  if (!elastic_expert_cache() || slots < 16 || slots > xcache_.S)
+    throw std::invalid_argument("Invalid expert cache slot count for this engine");
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  xc_pools_->require_usable();
+  const int before = xc_pools_->slots();
+  if (slots == before) return;
+  sync_streams_quiescent();
+  Q4XCache& c = xcache_;
+  const size_t nkeys = size_t(c.M) * 256;
+  // Every kernel that uses the cache tables runs on st_. Writing them there too keeps the writes ahead of all later
+  // kernels, also when a failed sync leaves this function while they are still queued.
+  if (slots > before) {
+    try {
+      xc_pools_->resize(slots);
+    } catch (const Q4KvOom& ex) {
+      throw Q4KvRefused(std::string("expert cache growth refused: ") + ex.what());  // the previous pages are intact
+    }
+    // A memset, so that no host buffer has to outlive a failed call.
+    const auto stamp_new = [&](int byte) {
+      ck(cudaMemsetAsync(c.stamp + before, byte, size_t(slots - before) * sizeof(*c.stamp), st_), "xcache stamp");
+      ck(cudaStreamSynchronize(st_), "xcache sync");
+    };
+    try {
+      stamp_new(0);  // 0 = never used: the new slots are the first ones decode fills
+    } catch (...) {
+      // Some zeros may have arrived and the kernel would pick such a slot, so ~0 goes back before unmapping.
+      try {
+        stamp_new(0xFF);
+        xc_pools_->resize(before);
+      } catch (const std::exception& ex) {
+        // Either the unmap failed after ~0 was written, or ~0 is unconfirmed and the pages stay: in both cases every
+        // slot the kernel can pick is backed.
+        std::fprintf(stderr, "[EngineQwen4] expert cache rollback failed: %s\n", ex.what());
+        xc_pools_->fail();
+      }
+      (void)cudaGetLastError();
+      throw;
+    }
+    return;
+  }
+  std::vector<int32_t>&map = xc_tables_->map, &owner = xc_tables_->owner;
+  std::vector<unsigned long long>& stamp = xc_tables_->stamp;
+  std::vector<const uint4*>&e13 = xc_tables_->e13, &e2 = xc_tables_->e2;
+  map.resize(nkeys);
+  owner.resize(size_t(c.S));
+  stamp.resize(size_t(c.S));
+  e13.resize(nkeys);
+  e2.resize(nkeys);
+  ck(cudaMemcpy(map.data(), c.map, nkeys * sizeof(int32_t), cudaMemcpyDeviceToHost), "xcache map");
+  ck(cudaMemcpy(owner.data(), c.owner, owner.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "xcache owner");
+  ck(cudaMemcpy(stamp.data(), c.stamp, stamp.size() * sizeof(stamp[0]), cudaMemcpyDeviceToHost), "xcache stamp");
+  ck(cudaMemcpy(e13.data(), c.eptr13, nkeys * sizeof(void*), cudaMemcpyDeviceToHost), "xcache eptr13");
+  ck(cudaMemcpy(e2.data(), c.eptr2, nkeys * sizeof(void*), cudaMemcpyDeviceToHost), "xcache eptr2");
+  q4_xcache_drop_tail(slots, owner, stamp, map, [&](int key) {
+    e13[size_t(key)] = xc_host13_[size_t(key)];
+    e2[size_t(key)] = xc_host2_[size_t(key)];
+  });
+  const auto upload = [&](void* dst, const auto& src, const char* what) {
+    ck(cudaMemcpyAsync(dst, src.data(), src.size() * sizeof(src[0]), cudaMemcpyHostToDevice, st_), what);
+  };
+  try {
+    // Pointers first: if a copy fails half-way, every pointer still leads to the right codes (nothing is unmapped yet).
+    upload(c.eptr13, e13, "xcache eptr13");
+    upload(c.eptr2, e2, "xcache eptr2");
+    upload(c.map, map, "xcache map");
+    upload(c.owner, owner, "xcache owner");
+    upload(c.stamp, stamp, "xcache stamp");
+    ck(cudaStreamSynchronize(st_), "xcache sync");  // no queued kernel may read an old pointer once the slots are unmapped
+  } catch (...) {
+    // The tables may now be partly new, which a later shrink cannot sort out: nothing is ever unmapped again.
+    xc_pools_->fail();
+    (void)cudaGetLastError();
+    throw;
+  }
+  xc_pools_->resize(slots);
+#endif
 }
 
 void EngineQwen4::set_dflash_tap_mode(int mode) {

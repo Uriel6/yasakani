@@ -398,6 +398,20 @@ they only read the cache and never fill it, so it holds what the last generation
 the slots directly and wins over the option. On closing, the engine prints how many expert reads the cache served
 (`expert cache stats: hits=... misses=...`).
 
+With `YSKN_Q4_EXPERT_CACHE_MAX_SLOTS=N` (experimental, CUDA, off by default) the cache can change size while the server runs.
+The load backs the slots of `--expert-cache` as before and reserves addresses, not VRAM, for up to `N` (an `N` below the
+loaded slots counts as those slots). Then, between requests:
+
+```sh
+curl -H "Authorization: Bearer $KEY" -d '{"slots": 2048}' http://127.0.0.1:8765/v1/expert-cache
+```
+
+It answers the slots and bytes in VRAM (`{}` only reports them). 409 means that a request is running or that the server uses
+`--parallel`: nothing changed, try again. 507 means that the VRAM is not free: the previous size keeps working. The conversation
+and the generated text do not depend on the size. New slots start empty and generation fills them. The engine leaves no VRAM
+margin of its own: ask for a size that leaves room for the other programs on the card. The endpoint uses the same key as the rest of
+the API: a server without `--api-key` accepts a resize from anyone who can reach its port.
+
 Measured on one RTX 3060 12 GB (PCIe 4.0 x8, desktop on the same card, Linux), 128K context, `--loop 2`, `--draft off`,
 `--host-expert-layers auto`, one run each. The same 4 new conversations per row (5K to 11K prompt tokens, up to 256 generated,
 no thinking, temperature 0), times as the engine reports them, differences paired per conversation against `off`:

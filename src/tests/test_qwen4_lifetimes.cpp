@@ -8,7 +8,9 @@
 #include "qwen4_capi.cpp"  // the Qwen4 C ABI, compiled into this test binary
 #include "yskn_v2_abi.h"
 #include <nlohmann/json.hpp>
+#include <cuda.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -21,16 +23,96 @@
 #include <utility>
 #include <vector>
 
-// The lifecycle binary links no CUDA runtime. Its mock device has no VMM driver.
+// A VMM driver for the resizable expert cache: address space bookkeeping only, nothing is ever touched.
+namespace fake_vmm {
+constexpr size_t kGranularity = size_t(2) << 20;
+inline bool enabled = false;
+inline std::map<CUdeviceptr, size_t> reserved, resident;
+inline CUdeviceptr next_address = CUdeviceptr(1) << 32;
+inline int fail_create_after = -1;
+inline bool fail_unmap = false, fail_access = false;
+inline int fail_unmap_after = -1;  // this many unmaps succeed, the following ones fail
+inline CUdeviceptr stuck = 0;      // the last mapping whose unmap failed
+inline void (*before_unmap)() = nullptr;
+
+inline size_t mapped_bytes() {
+  size_t n = 0;
+  for (const auto& r : resident) n += r.second;
+  return n;
+}
+CUresult CUDAAPI device_get(CUdevice* d, int ordinal) { *d = ordinal; return CUDA_SUCCESS; }
+CUresult CUDAAPI attribute(int* value, CUdevice_attribute, CUdevice) { *value = 1; return CUDA_SUCCESS; }
+CUresult CUDAAPI granularity(size_t* g, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) {
+  *g = kGranularity;
+  return CUDA_SUCCESS;
+}
+CUresult CUDAAPI reserve(CUdeviceptr* p, size_t n, size_t, CUdeviceptr, unsigned long long) {
+  *p = next_address;
+  next_address += n;
+  reserved.emplace(*p, n);
+  return CUDA_SUCCESS;
+}
+CUresult CUDAAPI address_free(CUdeviceptr p, size_t n) {
+  yskn_mock_cuda::require(reserved.count(p) && reserved.at(p) == n, "freed an unknown address range");
+  reserved.erase(p);
+  return CUDA_SUCCESS;
+}
+CUresult CUDAAPI create(CUmemGenericAllocationHandle* h, size_t, const CUmemAllocationProp*, unsigned long long) {
+  if (fail_create_after == 0) return CUDA_ERROR_OUT_OF_MEMORY;
+  if (fail_create_after > 0) --fail_create_after;
+  *h = 1;
+  return CUDA_SUCCESS;
+}
+CUresult CUDAAPI release(CUmemGenericAllocationHandle) { return CUDA_SUCCESS; }
+CUresult CUDAAPI map(CUdeviceptr p, size_t n, size_t, CUmemGenericAllocationHandle, unsigned long long) {
+  yskn_mock_cuda::require(resident.emplace(p, n).second, "overlapping mapping");
+  return CUDA_SUCCESS;
+}
+CUresult CUDAAPI unmap(CUdeviceptr p, size_t n) {
+  if (before_unmap) before_unmap();
+  if (fail_unmap || fail_unmap_after == 0) {
+    stuck = p;
+    return CUDA_ERROR_UNKNOWN;
+  }
+  if (fail_unmap_after > 0) --fail_unmap_after;
+  yskn_mock_cuda::require(resident.count(p) && resident.at(p) == n, "an unmap must cover exactly one mapping");
+  resident.erase(p);
+  return CUDA_SUCCESS;
+}
+CUresult CUDAAPI access(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) {
+  return fail_access ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
+}
+
+inline void* entry_point(const char* name) {
+  const std::pair<const char*, void*> table[] = {
+      {"cuDeviceGet", reinterpret_cast<void*>(&device_get)},
+      {"cuDeviceGetAttribute", reinterpret_cast<void*>(&attribute)},
+      {"cuMemGetAllocationGranularity", reinterpret_cast<void*>(&granularity)},
+      {"cuMemAddressReserve", reinterpret_cast<void*>(&reserve)},
+      {"cuMemAddressFree", reinterpret_cast<void*>(&address_free)},
+      {"cuMemCreate", reinterpret_cast<void*>(&create)},
+      {"cuMemRelease", reinterpret_cast<void*>(&release)},
+      {"cuMemMap", reinterpret_cast<void*>(&map)},
+      {"cuMemUnmap", reinterpret_cast<void*>(&unmap)},
+      {"cuMemSetAccess", reinterpret_cast<void*>(&access)}};
+  for (const auto& e : table)
+    if (std::strcmp(e.first, name) == 0) return e.second;
+  return nullptr;
+}
+}  // namespace fake_vmm
+
+// The lifecycle binary links no CUDA runtime. Its mock device has no VMM driver unless a test enables the fake one.
 #if CUDART_VERSION >= 12050
 extern "C" cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion(
-    const char*, void** entry, unsigned int, unsigned long long, cudaDriverEntryPointQueryResult*) {
+    const char* name, void** entry, unsigned int, unsigned long long, cudaDriverEntryPointQueryResult* status) {
 #else
 extern "C" cudaError_t CUDARTAPI cudaGetDriverEntryPoint(
-    const char*, void** entry, unsigned long long, cudaDriverEntryPointQueryResult*) {
+    const char* name, void** entry, unsigned long long, cudaDriverEntryPointQueryResult* status) {
 #endif
-  if (entry) *entry = nullptr;
-  return cudaErrorNotSupported;
+  void* found = fake_vmm::enabled ? fake_vmm::entry_point(name) : nullptr;
+  if (entry) *entry = found;
+  if (status && found) *status = cudaDriverEntryPointSuccess;
+  return found ? cudaSuccess : cudaErrorNotSupported;
 }
 
 namespace {
@@ -131,25 +213,40 @@ void add_qsa_layer(Q4Writer& w) {
   }
 }
 
-void write_model_dir(const std::filesystem::path& dir, bool use_lnord_head, bool qsa_layer = false) {
+// One GDN layer with LNORD routed experts, the least an expert cache needs. Nothing reads the weights.
+void add_moe_layer(Q4Writer& w) {
+  for (const char* name : {"attn_hc.norm", "mlp_hc.norm", "gdn.conv1d", "gdn.A_log", "gdn.dt_bias", "gdn.norm", "sh.gate"})
+    w.add_tensor(std::string("L0.") + name, yskn_q4::DT_F32, {4}, 16);
+  for (const char* name : {"attn_hc.down", "attn_hc.inj", "attn_hc.up", "mlp_hc.down", "mlp_hc.inj", "mlp_hc.up",
+                           "gdn.qkvz", "gdn.ab", "gdn.out", "moe.router", "sh.gu", "sh.down"})
+    w.add_tensor(std::string("L0.") + name, yskn_q4::DT_BF16, {1, 8}, 16);
+  w.add_tensor("lnord.lut8_k4", yskn_q4::DT_U8, {4096}, 8192u);
+  for (const char* name : {"moe.w13", "moe.w2"}) {
+    w.add_tensor(std::string("L0.") + name + ".lno", yskn_q4::DT_LNORD_K4, {1, 16}, 16);
+    w.add_tensor(std::string("L0.") + name + ".sc", yskn_q4::DT_F16, {8}, 16);
+  }
+}
+
+void write_model_dir(const std::filesystem::path& dir, bool use_lnord_head, bool qsa_layer = false, bool moe_layer = false) {
   std::filesystem::create_directories(dir);
   Q4Writer w;
   w.meta = {
       {"hidden_size", 2048},
-      {"num_layers", 0},
+      {"num_layers", moe_layer ? 1 : 0},
       {"vocab_size", 128},
       {"hc_count", 4},
       {"hc_lowrank", 256},
       {"rms_norm_eps", 1e-6},
       {"rope_theta", 10000000.0},
       {"ple_layer", -1},
-      {"layer_types", json::array()},
+      {"layer_types", moe_layer ? json::array({0}) : json::array()},
   };
   if (qsa_layer) {
     w.meta["num_layers"] = 1;
     w.meta["layer_types"] = json::array({1});
     add_qsa_layer(w);
   }
+  if (moe_layer) add_moe_layer(w);
   w.add_tensor("embed", yskn_q4::DT_BF16, {128, 2048}, 128u * 2048u * 2u);
   if (use_lnord_head) {
     // Exercises upload_f16_as_tau() RAII cleanup on injected alloc failure.
@@ -432,6 +529,365 @@ void test_kv_host_window(const std::filesystem::path& dir) {
   std::puts("Qwen4: KV host window prefill, reset and state_restore passed");
 }
 
+// The expert cache as the engine streams see it: the stamps the resolve kernel reads (it evicts the smallest, so 0 is
+// taken first and ~0 last) and the writes of a resize that no sync has confirmed yet.
+constexpr int kCacheCapacity = 256, kCacheLoaded = 16;
+constexpr unsigned long long kClock0 = 7, kOff = ~0ull;
+struct QueuedWrite {
+  cudaStream_t stream;
+  const void* src;            // null for a memset
+  std::vector<uint8_t> sent;  // what the source held when the copy was issued
+  void* dst;
+};
+struct CacheModel {
+  uintptr_t base = 0;
+  std::vector<unsigned long long> stamp;
+  std::vector<QueuedWrite> queued;
+  bool resizing = false;  // only the writes and syncs of resize_expert_cache are tracked and faulted
+  int pass_writes = 0, fail_writes = 0, fail_reads = 0, fail_syncs = 0, resolves = 0;
+
+  bool all(int from, int to, unsigned long long value) const {
+    for (int i = from; i < to; ++i)
+      if (stamp[size_t(i)] != value) return false;
+    return true;
+  }
+} cache;
+
+cudaError_t cache_write(void* dst, const void* src, int value, size_t bytes, cudaStream_t stream) {
+  bool fail = false;
+  if (cache.pass_writes > 0) {
+    --cache.pass_writes;
+  } else if (cache.fail_writes > 0) {
+    --cache.fail_writes;
+    fail = true;
+  }
+  const uintptr_t to = reinterpret_cast<uintptr_t>(dst);
+  if (to >= cache.base && to + bytes <= cache.base + kCacheCapacity * sizeof(unsigned long long)) {
+    auto* at = reinterpret_cast<char*>(cache.stamp.data()) + (to - cache.base);
+    const size_t delivered = fail ? bytes / 2 : bytes;  // a failed write still delivers half of the data
+    if (src) std::memcpy(at, src, delivered);
+    else std::memset(at, value, delivered);
+  }
+  const auto* from = static_cast<const uint8_t*>(src);
+  cache.queued.push_back({stream, src, from ? std::vector<uint8_t>(from, from + bytes) : std::vector<uint8_t>(), dst});
+  return fail ? cudaErrorUnknown : cudaSuccess;
+}
+
+cudaError_t cache_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t stream) {
+  if (!cache.base) {  // the load's upload of the whole stamp array
+    const auto* v = static_cast<const unsigned long long*>(src);
+    if (kind == cudaMemcpyHostToDevice && bytes == kCacheCapacity * sizeof(*v) && v[0] == kClock0 && v[kCacheLoaded] == kOff) {
+      cache.base = reinterpret_cast<uintptr_t>(dst);
+      cache.stamp.assign(v, v + kCacheCapacity);
+    }
+    return cudaSuccess;
+  }
+  if (!cache.resizing) return cudaSuccess;
+  if (kind == cudaMemcpyHostToDevice) return cache_write(dst, src, 0, bytes, stream);
+  if (cache.fail_reads > 0) {
+    --cache.fail_reads;
+    return cudaErrorUnknown;
+  }
+  return cudaSuccess;
+}
+
+cudaError_t cache_memset(void* dst, int value, size_t bytes, cudaStream_t stream) {
+  return cache.resizing ? cache_write(dst, nullptr, value, bytes, stream) : cudaSuccess;
+}
+
+cudaError_t cache_sync(cudaStream_t stream) {
+  const auto on_stream = [&](const QueuedWrite& w) { return w.stream == stream; };
+  if (cache.fail_syncs > 0 && std::any_of(cache.queued.begin(), cache.queued.end(), on_stream)) {
+    --cache.fail_syncs;
+    return cudaErrorUnknown;
+  }
+  cache.queued.erase(std::remove_if(cache.queued.begin(), cache.queued.end(), on_stream), cache.queued.end());
+  return cudaSuccess;
+}
+
+// Called by the resolve kernel's launch stub: whatever is still queued has to be ahead of it on its own stream, with the
+// source it was issued from still intact (ASan reports a freed one).
+void check_resolve(cudaStream_t stream) {
+  ++cache.resolves;
+  for (const auto& w : cache.queued) {
+    require(w.stream == stream, "inference resumed with a table write queued on a stream it does not wait for");
+    require(!w.src || std::memcmp(w.src, w.sent.data(), w.sent.size()) == 0, "the source of a queued copy changed");
+  }
+}
+void (*on_resolve)(cudaStream_t) = nullptr;
+
+// Every checked unmap of these tests returns to the loaded size: by then no slot beyond it may be choosable.
+void check_before_unmap() {
+  require(cache.queued.empty(), "unmapped while a table write could still be pending");
+  require(cache.all(kCacheLoaded, kCacheCapacity, kOff), "unmapped a slot the kernel could pick");
+}
+
+template <class E = std::runtime_error, class F>
+std::string error_of(F f) {
+  try {
+    f();
+  } catch (const E& ex) {
+    return ex.what();
+  }
+  return "";
+}
+
+const std::string kStampError = "CUDA error in xcache stamp: injected CUDA error";
+const std::string kSyncError = "CUDA error in xcache sync: injected CUDA error";
+const std::string kUnmapError = "CUDA expert cache unmap failed; reopen engine";
+
+// One engine with a resizable cache: 16 slots loaded, room for 256.
+struct CacheEngine {
+  std::unique_ptr<yskn_q4::EngineQwen4> eng;
+  size_t loaded = 0;
+
+  explicit CacheEngine(const std::filesystem::path& dir) {
+    cache = CacheModel{};
+    reset();
+    eng = std::make_unique<yskn_q4::EngineQwen4>((dir / "model.yq4").string(), (dir / "model.ple8").string(), 64, true,
+                                                 "", 3);
+    require(eng->elastic_expert_cache() && eng->expert_cache_capacity() == kCacheCapacity, "no resizable cache");
+    require(cache.base != 0, "the load did not upload the stamps");
+    loaded = eng->expert_cache_mapped_bytes();
+    fake_vmm::before_unmap = check_before_unmap;
+  }
+  ~CacheEngine() {
+    fake_vmm::before_unmap = nullptr;
+    fake_vmm::fail_create_after = fake_vmm::fail_unmap_after = -1;
+    fake_vmm::fail_unmap = fake_vmm::fail_access = false;
+    watch_teardown();
+    eng.reset();
+    reset();
+    require(fake_vmm::resident.empty() && fake_vmm::reserved.empty(), "expert cache pages leaked");
+  }
+
+  template <class E = std::runtime_error>
+  std::string resize(int slots) {
+    cache.resizing = true;
+    const std::string error = error_of<E>([&] { eng->resize_expert_cache(slots); });
+    cache.resizing = false;
+    return error;
+  }
+  int slots() const { return eng->expert_cache_slots(); }
+  bool backed() const { return eng->expert_cache_mapped_bytes() == fake_vmm::mapped_bytes(); }
+
+  void infer() {
+    const int before = cache.resolves;
+    (void)eng->decode_one(1, /*use_graph=*/false, /*update_draft=*/false);
+    require(cache.resolves == before + 1, "inference did not launch the resolve kernel");
+  }
+  void unchanged() {
+    require(slots() == kCacheLoaded, "a failed growth must keep the previous size");
+    require(eng->expert_cache_mapped_bytes() == loaded && backed(), "new pages stayed mapped");
+    require(cache.all(kCacheLoaded, kCacheCapacity, kOff) && cache.queued.empty(), "a dropped slot can be picked");
+    infer();
+  }
+  void grows(int to) {
+    require(resize(to).empty(), "a growth that must work failed");
+    require(slots() == to && eng->expert_cache_mapped_bytes() > loaded && backed(), "the cache did not grow");
+    require(cache.all(kCacheLoaded, to, 0) && cache.all(to, kCacheCapacity, kOff) && cache.queued.empty(),
+            "the new slots were not stamped");
+    infer();
+  }
+  void shrinks() {
+    require(resize(kCacheLoaded).empty(), "a shrink that must work failed");
+    unchanged();
+  }
+  // Close while the sync of a teardown fails too: nothing a queued write may still use goes away.
+  void closes_unconfirmed() {
+    require(!cache.queued.empty(), "no write is queued");
+    const auto mapped = fake_vmm::resident;
+    cache.fail_syncs = 1;
+    eng.reset();
+    require(cache.fail_syncs == 0, "the teardown did not try to sync");
+    require(fake_vmm::resident == mapped, "close unmapped the cache with writes still queued");
+    for (const auto& w : cache.queued)
+      require(!w.src || std::memcmp(w.src, w.sent.data(), w.sent.size()) == 0, "close freed the source of a queued copy");
+    require(cache.queued.size() == 5 && yskn_mock_cuda::total_live() == 5, "close must keep the five tables and nothing else");
+    for (const auto& w : cache.queued)  // aborts if the handle is not live
+      require(cudaFree(w.dst) == cudaSuccess, "close freed the destination of a queued copy");
+    fake_vmm::resident.clear();  // the engine keeps them until the process ends
+    fake_vmm::reserved.clear();
+  }
+  // No request is accepted any more (the current size, shrinks and growths), and nothing is written or moved.
+  void refuses(int size) {
+    require(slots() == size && backed(), "wrong size after the failure");
+    require(cache.all(size, kCacheCapacity, kOff), "a slot beyond the reported size can be picked");
+    const size_t mapped = eng->expert_cache_mapped_bytes();
+    const size_t queued = cache.queued.size();
+    for (int to : {size, kCacheLoaded, 100, kCacheCapacity})
+      require(resize(to) == "CUDA expert cache failed before; reopen engine", "a resize was accepted after the failure");
+    require(slots() == size && eng->expert_cache_mapped_bytes() == mapped && backed(), "a refused resize moved pages");
+    require(cache.queued.size() == queued, "a refused resize wrote the tables");
+    infer();
+  }
+};
+
+// One failure: the previous size comes back (or nothing was written) and the next request works.
+void test_cache_retries(const std::filesystem::path& dir) {
+  CacheEngine c(dir);
+  cache.fail_writes = 1;
+  require(c.resize(200) == kStampError, "a failed stamp write must be reported");
+  c.unchanged();
+  c.grows(200);
+  c.shrinks();
+
+  cache.fail_syncs = 1;
+  require(c.resize(200) == kSyncError, "a failed stamp sync must be reported");
+  c.unchanged();
+  c.grows(200);
+
+  cache.fail_reads = 1;  // a shrink that has written nothing yet
+  require(c.resize(kCacheLoaded) == "CUDA error in xcache map: injected CUDA error", "a failed read must be reported");
+  require(c.slots() == 200, "a failed read changed the size");
+  c.shrinks();
+
+  fake_vmm::fail_create_after = 2;
+  require(c.resize<yskn_q4::Q4KvRefused>(200) == "expert cache growth refused: CUDA KV create out of memory",
+          "out of memory must be the refusal");
+  c.unchanged();
+  fake_vmm::fail_create_after = -1;
+  c.grows(200);
+  c.shrinks();
+}
+
+// The stamps could not be written nor reset: the pages stay, so every slot the kernel can pick is backed. Only reopening
+// the engine resizes again; its teardown (~CacheEngine) still releases every page.
+void test_cache_unwritable_stamps(const std::filesystem::path& dir) {
+  struct Case { int pass_writes, fail_writes, fail_syncs; const std::string& error; };
+  for (const Case& k : {Case{0, 0, 2, kSyncError}, Case{0, 2, 0, kStampError}, Case{1, 1, 1, kSyncError},
+                        Case{0, 1, 1, kStampError}}) {
+    CacheEngine c(dir);
+    cache.pass_writes = k.pass_writes;
+    cache.fail_writes = k.fail_writes;
+    cache.fail_syncs = k.fail_syncs;
+    require(c.resize(200) == k.error, "a failed rollback must not replace the error");
+    require(c.eng->expert_cache_mapped_bytes() > c.loaded && c.backed(), "slots the kernel could pick must stay backed");
+    c.infer();
+    c.refuses(200);
+  }
+}
+
+// The rollback cannot unmap: at the first chunk, inside the first pool, or on the second pool after the first.
+void test_cache_partial_rollback(const std::filesystem::path& dir) {
+  for (int unmaps : {0, 1, 6}) {
+    CacheEngine c(dir);
+    cache.fail_writes = 1;
+    fake_vmm::fail_unmap_after = unmaps;
+    require(c.resize(200) == kStampError, "a failed rollback must not replace the error");
+    require(cache.all(kCacheLoaded, kCacheCapacity, kOff) && cache.queued.empty(), "a slot without pages can be picked");
+    c.refuses(kCacheLoaded);
+  }
+}
+
+void test_cache_failed_shrink(const std::filesystem::path& dir) {
+  // Each of the five table writes, then their sync. Nothing may be unmapped.
+  for (int write = 0; write <= 5; ++write) {
+    CacheEngine c(dir);
+    c.grows(200);
+    const size_t mapped = c.eng->expert_cache_mapped_bytes();
+    if (write < 5) {
+      cache.pass_writes = write;
+      cache.fail_writes = 1;
+    } else {
+      cache.fail_syncs = 1;
+    }
+    const std::string error = c.resize(kCacheLoaded);
+    require(error.rfind("CUDA error in xcache ", 0) == 0, "a failed shrink must be reported");
+    require(c.eng->expert_cache_mapped_bytes() == mapped, "a failed shrink unmapped slots");
+    c.infer();
+    c.refuses(200);
+  }
+  for (int unmaps : {0, 6}) {
+    CacheEngine c(dir);
+    c.grows(200);
+    fake_vmm::fail_unmap_after = unmaps;
+    require(c.resize(kCacheLoaded) == kUnmapError, "a failed unmap must be reported");
+    c.refuses(kCacheLoaded);
+  }
+}
+
+// A growth whose own mapping fails and cannot be cleaned up.
+void test_cache_failed_map(const std::filesystem::path& dir) {
+  {
+    CacheEngine c(dir);
+    fake_vmm::fail_create_after = 2;
+    fake_vmm::fail_unmap = true;
+    require(c.resize<yskn_q4::Q4KvRefused>(200) == "expert cache growth refused: CUDA KV create out of memory",
+            "a failed rollback must not replace the out-of-memory refusal");
+    fake_vmm::fail_unmap = false;
+    c.refuses(kCacheLoaded);
+  }
+  CacheEngine c(dir);
+  fake_vmm::fail_access = fake_vmm::fail_unmap = true;
+  require(c.resize(200) == "CUDA KV map cleanup failed; reopen engine", "a failed map cleanup must be reported");
+  fake_vmm::fail_access = fake_vmm::fail_unmap = false;
+  require(c.slots() == kCacheLoaded, "wrong size after a failed map cleanup");
+  require(c.resize(kCacheLoaded).find("reopen engine") != std::string::npos, "a resize was accepted after the failure");
+  // That chunk stayed mapped and the pool does not count it (q4_kv_vmm.hpp, shared with the dynamic KV): drop it here.
+  require(fake_vmm::resident.erase(fake_vmm::stuck) == 1, "no mapping was left behind");
+}
+
+void test_cache_unconfirmed_close(const std::filesystem::path& dir) {
+  CacheEngine e(dir);
+  e.grows(200);
+  cache.fail_syncs = 1;
+  require(!e.resize(kCacheLoaded).empty(), "a failed shrink sync was not reported");
+  e.closes_unconfirmed();
+}
+
+// An open that runs out of memory half-way has no cache to keep, also when its teardown cannot sync.
+void test_cache_failed_open(const std::filesystem::path& dir) {
+  cache = CacheModel{};
+  reset();
+  fake_vmm::fail_create_after = 1;
+  yskn_mock_cuda::on_sync = [](cudaStream_t stream) {
+    if (!stream || fake_vmm::fail_create_after != 0) return cudaSuccess;
+    std::lock_guard<std::mutex> lock(yskn_mock_cuda::mu);
+    yskn_mock_cuda::resource_locked(stream, Kind::stream).drained = true;  // the mock's own check is not under test
+    return cudaErrorUnknown;
+  };
+  const std::string error = error_of([&] {
+    yskn_q4::EngineQwen4((dir / "model.yq4").string(), (dir / "model.ple8").string(), 64, true, "", 3);
+  });
+  fake_vmm::fail_create_after = -1;
+  yskn_mock_cuda::on_sync = cache_sync;
+  require(error.find("CUDA KV create out of memory") != std::string::npos, "the open lost its error");
+  require(yskn_mock_cuda::total_live() == 0 && fake_vmm::resident.empty() && fake_vmm::reserved.empty(),
+          "a failed open kept cache resources");
+}
+
+void test_expert_cache_failures(const std::filesystem::path& dir) {
+  using yskn_mock_cuda::set_env;
+  set_env("YSKN_Q4_HOST_EXPERT_LAYERS", "1");
+  set_env("YSKN_Q4_EXPERT_CACHE_SLOTS", "16");
+  set_env("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS", "256");
+  set_env("YSKN_Q4_EXPERT_CACHE_CLOCK0", "7");
+  fake_vmm::enabled = true;
+  yskn_mock_cuda::on_copy = cache_copy;
+  yskn_mock_cuda::on_memset = cache_memset;
+  yskn_mock_cuda::on_sync = cache_sync;
+  on_resolve = check_resolve;
+
+  test_cache_retries(dir);
+  test_cache_partial_rollback(dir);
+  test_cache_unwritable_stamps(dir);
+  test_cache_failed_shrink(dir);
+  test_cache_failed_map(dir);
+  test_cache_unconfirmed_close(dir);
+  test_cache_failed_open(dir);
+
+  yskn_mock_cuda::on_copy = nullptr;
+  yskn_mock_cuda::on_memset = nullptr;
+  yskn_mock_cuda::on_sync = nullptr;
+  on_resolve = nullptr;
+  fake_vmm::enabled = false;
+  for (const char* name : {"YSKN_Q4_HOST_EXPERT_LAYERS", "YSKN_Q4_EXPERT_CACHE_SLOTS", "YSKN_Q4_EXPERT_CACHE_MAX_SLOTS",
+                           "YSKN_Q4_EXPERT_CACHE_CLOCK0"})
+    set_env(name, nullptr);
+  std::puts("Qwen4: expert cache resize failures passed");
+}
+
 }  // namespace
 
 // No-op stubs for Qwen4 CUDA kernel / subsystem TUs (ZERO .cu files / ZERO libcudart).
@@ -472,7 +928,8 @@ void launch_q4_gdn_prefill_chunk64(float const*, float const*, float const*, flo
 void launch_q4_gdn_commit_all(const float*, const float*, const float*, const float*, const float*, float*, const int32_t*, int, cudaStream_t, int) {}
 void launch_q4_gdn_conv_commit_all(const float*, float*, const int32_t*, int, cudaStream_t) {}
 void launch_q4_qsa_prep(float const*, float const*, float const*, float const*, float const*, int const* d_pos0, int T, int, float, float, float*, float*, float*, uint16_t*, uint16_t*, yskn_q4::Q4RotG4Layer, uint8_t*, float*, float*, int*, int*, cudaStream_t, float*, int*, int const*, int, float const*, yskn_q4::Q4QsaPrefillView) {
-  mtp_calls.push_back({device_ints.at(d_pos0), T, last_embedded});  // the fixture's trunk has no attention layer
+  // Only positions the MTP test fed through copies are known; the MTP fixture's trunk has no attention layer.
+  if (const auto it = device_ints.find(d_pos0); it != device_ints.end()) mtp_calls.push_back({it->second, T, last_embedded});
 }
 void launch_q4_qsa_concat_qkv_idx(float const*, float const*, float*, int, cudaStream_t) {}
 void launch_q4_qsa_index_select(float const*, uint8_t const*, float const*, int const*, int, int, int*, float*, cudaStream_t, int) {}
@@ -488,7 +945,9 @@ void launch_q4_moe_router_route(yskn_q4::Q4Weight const&, float const*, float co
 void launch_q4_moe_lnord_fused9(float const*, uint32_t const*, float const*, yskn_q4::Q4MoeLnordWeights const&, yskn_q4::Q4MoeLnordShared const*, yskn_q4::Q4MoeLnordHcDesc const*, float*, int, int, bool, yskn_q4::Q4MoeLnordWorkspace&, cudaStream_t, bool) {}
 void launch_q4_moe_nvfp4_fused9(__half const*, uint32_t const*, float const*, float const*, uint8_t const*, uint8_t const*, float const*, uint8_t const*, uint8_t const*, float const*, yskn_q4::Q4Weight const*, yskn_q4::Q4Weight const*, __half*, float*, int, int, int, int, cudaStream_t) {}
 void launch_q4_moe_nvfp4_turbo(float const*, uint32_t const*, float const*, uint8_t const*, uint8_t const*, float const*, uint8_t const*, uint8_t const*, float const*, float*, int, int, int, int, yskn_q4::Q4MoeTurboWorkspace&, cudaStream_t, int, yskn_q4::Q4MoeForcePath) {}
-void launch_q4_xcache_resolve_fill(yskn_q4::Q4XCache const&, int, uint32_t const*, cudaStream_t, int) {}
+void launch_q4_xcache_resolve_fill(yskn_q4::Q4XCache const&, int, uint32_t const*, cudaStream_t stream, int) {
+  if (on_resolve) on_resolve(stream);
+}
 bool q4_xcache_can_resolve(yskn_q4::Q4XCache const&, int) { return false; }
 void launch_q4_linear(yskn_q4::Q4Weight const&, float const*, __half const*, float*, int, cudaStream_t, bool) {}
 void launch_q4_quant_q8_prefill(float const*, int*, float*, int, int, cudaStream_t) {}
@@ -782,6 +1241,8 @@ int main() {
   write_host_layer_model_dir(dir_host);
   const auto dir_qsa = fixture_dir / "q4_qsa";
   write_model_dir(dir_qsa, /*use_lnord_head=*/false, /*qsa_layer=*/true);
+  const auto dir_moe = fixture_dir / "q4_moe";
+  write_model_dir(dir_moe, /*use_lnord_head=*/false, /*qsa_layer=*/false, /*moe_layer=*/true);
 
   test_open_and_faults(dir_bf16);
   test_open_and_faults(dir_lno);
@@ -789,6 +1250,7 @@ int main() {
   test_half_done_block(dir_host);
   test_mtp_rows(fixture_dir / "q4_mtp");
   test_kv_host_window(dir_qsa);
+  test_expert_cache_failures(dir_moe);
 
   std::filesystem::current_path(build_dir);
   std::filesystem::remove_all(fixture_dir);
