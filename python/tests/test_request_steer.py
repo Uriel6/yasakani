@@ -35,6 +35,13 @@ from yasakani.server import ApiState, ServerConfig, bind
 LIBRE = ("/steer/refusal.f32:scale=1,attn=1,ffn=1",)
 
 
+def _without_ids_and_times(value):
+    """A reply without what differs between any two replies to the same request."""
+    if isinstance(value, dict):
+        return {k: _without_ids_and_times(v) for k, v in value.items() if k not in ("id", "created", "created_at", "completed_at")}
+    return [_without_ids_and_times(v) for v in value] if isinstance(value, list) else value
+
+
 class ParseProfilesTests(unittest.TestCase):
     def test_names_specs_and_stacks(self):
         env = {"YASAKANI_STEER_PROFILES": "libre=/s/a.f32:scale=1,attn=1; two=/s/a.f32\ntwo=/s/b.f32:scale=0.5;"}
@@ -249,9 +256,15 @@ class ServerSteerTests(unittest.TestCase):
 
     def test_without_profiles_nothing_changes(self):
         self.cfg.steer_profiles = {}
-        self.assertEqual(self.chat()[0], 200)
+        for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+            self.chat(path)                                          # warm-up: a first prompt reports no cached tokens
+            code, plain = self.chat(path)
+            self.assertEqual(code, 200)
+            for value in ("x", False, ""):                          # the field is ignored, whatever it holds
+                with self.subTest(path=path, steer=value):
+                    code, body = self.chat(path, steer=value)
+                    self.assertEqual((code, _without_ids_and_times(body)), (200, _without_ids_and_times(plain)))
         self.assertEqual(self.selected, [])
-        self.assertEqual(self.chat(steer="libre")[0], 400)
         self.assertNotIn("steer_profiles", self.call("GET", "/v1/models")[1]["data"][0])
 
 

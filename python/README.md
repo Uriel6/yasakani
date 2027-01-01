@@ -624,7 +624,8 @@ export YASAKANI_STEER_PROFILES="concise=/steer/concise.f32:scale=0.8;formal=/ste
 
 * Entries are `NAME=SPEC`, separated by `;` or a newline, with the `SPEC` syntax of `--steer`. Repeating a name stacks its files in order. The files are validated when the server starts.
 * The `steer` field works on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, and applies to that request only. It replaces the `--steer` of the server; it is not added to it. Without the field, or with `null`, the request keeps the `--steer` of the server.
-* A client can only use the configured names, never a path. An unknown name gets a 400. `/v1/models` lists the names in `steer_profiles`.
+* A client can only use the configured names, never a path. An unknown name or a value that is not a string gets a 400. `/v1/models` lists the names in `steer_profiles`.
+* A server without profiles ignores the `steer` field, whatever it holds.
 * The conversation cache (`--conv-cache-mib`) keeps the conversations of each steering apart: clients that alternate never share them, and continue theirs while they fit in the cache. What the cache does not hold (short conversations, conversations with images) is read again after a change of steering.
 * Limits: it cannot be combined with committed turns (`YSKN_COMMITTED_TURNS_MODE`), and `/v1/systemone`, `/v1/clairic` and `/v1/extract` always use the steering of the server.
 

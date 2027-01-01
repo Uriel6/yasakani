@@ -20,6 +20,7 @@
   when the thinking has taken that many tokens it is closed and the model goes on to the answer.
 * ``steer`` (a request field, Qwen4): the name of a steering profile of the environment variable YASAKANI_STEER_PROFILES
   (``NAME=FILE[:scale=S,attn=A,ffn=F]``, separated by ``;``).  It applies to that request only; the others keep ``--steer``.
+  A server without profiles ignores the field.
 * Optional still-image input through ``image_url`` (Qwen3.8: configure --mmproj, --llama-dir and --vision-model; Inkling-2 Mini:
   on by itself when the model folder has its image tower, ``--vision off`` turns it off; the Linux
   engine of the published folder encodes on the GPU as well).  ``/v1/models`` says whether the model
@@ -604,13 +605,15 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False, *,
 
 
 def parse_steer(body: dict, cfg: ServerConfig) -> Optional[str]:
-    """The steering profile a request names in ``steer``, or None for the server's own steering."""
+    """The steering profile a request names in ``steer``, or None for the server's own steering.
+
+    A server without profiles ignores the field, whatever it holds."""
     name = body.get("steer")
-    if name is None:
+    if name is None or not cfg.steer_profiles:
         return None
     if not isinstance(name, str) or name not in cfg.steer_profiles:
         raise RequestError("steer must be the name of a steering profile of this server (%s)"
-                           % (", ".join(sorted(cfg.steer_profiles)) or "it has none"))
+                           % ", ".join(sorted(cfg.steer_profiles)))
     return name
 
 
