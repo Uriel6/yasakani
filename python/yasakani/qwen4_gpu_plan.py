@@ -476,7 +476,9 @@ def kv_host_pinned_mib(max_ctx: int, *, loop_passes: int = 1, environ: Optional[
     mode, win = kv_host_setting(environ)
     if mode == "off" or (mode == "window" and win >= max_ctx):
         return 0.0
-    return _qsa_layers(loop_passes) * KV_HOST_CODE_BYTES_PER_POS_LAYER * int(max_ctx) / MIB
+    # The MTP draft layer pins its codes too.  Its saved VRAM is not credited: the MTP reservation stays conservative.
+    mtp = 1 if (os.environ if environ is None else environ).get("YSKN_Q4_MTP") else 0
+    return (_qsa_layers(loop_passes) + mtp) * KV_HOST_CODE_BYTES_PER_POS_LAYER * int(max_ctx) / MIB
 
 
 def cache_vram_gib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: int = 1) -> float:

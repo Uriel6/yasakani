@@ -54,6 +54,13 @@ class KvHostVramTest(unittest.TestCase):
         self.assertAlmostEqual(plan.kv_host_saved_vram_mib(CTX, environ=env("window")), 677.5, places=3)
         self.assertAlmostEqual(plan.kv_host_pinned_mib(CTX, environ=env("window:32k")), 1020.0, places=3)
 
+    def test_the_mtp_layer_pins_its_kv_too(self):
+        mtp = {"YSKN_Q4_MTP": "mtp.yskn"}
+        self.assertAlmostEqual(plan.kv_host_pinned_mib(CTX, environ=dict(env("all"), **mtp)), 1122.0, places=3)
+        self.assertAlmostEqual(plan.kv_host_pinned_mib(CTX, environ=dict(env("window:32k"), **mtp)), 1122.0, places=3)
+        self.assertEqual(plan.kv_host_pinned_mib(CTX, environ=dict(env("off"), **mtp)), 0.0)
+        self.assertEqual(plan.kv_host_pinned_mib(CTX, environ=dict(env("window:262144"), **mtp)), 0.0)
+
     def test_window_covering_the_context_is_off(self):
         e = env("window:262144")
         self.assertEqual(plan.kv_host_saved_vram_mib(CTX, environ=e), 0.0)
