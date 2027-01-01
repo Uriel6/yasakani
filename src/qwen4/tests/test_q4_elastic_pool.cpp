@@ -16,6 +16,7 @@ struct Memory {
   std::map<uintptr_t, size_t> reserved, resident;
   int fail_after = -1;
   bool fail_unmap = false;
+  int fail_unmap_after = -1;  // this many unmaps succeed, the following ones fail
   size_t bytes() const {
     size_t n = 0;
     for (const auto& r : resident) n += r.second;
@@ -56,7 +57,8 @@ struct Device {
     require(mem.resident.emplace(p, n).second, "overlapping mapping");
   }
   bool unmap(uintptr_t p, size_t n) {
-    if (mem.fail_unmap) return false;
+    if (mem.fail_unmap || mem.fail_unmap_after == 0) return false;
+    if (mem.fail_unmap_after > 0) --mem.fail_unmap_after;
     require(mem.resident.at(p) == n, "an unmap must cover exactly one mapping");
     mem.resident.erase(p);
     return true;
@@ -150,6 +152,32 @@ void failed_unmap() {
   throws<std::runtime_error>([&] { p.resize(512); }, "a failed unmap must be reported");
   m.fail_unmap = false;
   throws<std::runtime_error>([&] { p.resize(2048); }, "no resize after a failed unmap");
+  require(p.slots() == 512, "a failed shrink must not claim the slots it was dropping");
+}
+
+// 2048 slots are 74 and 38 chunks: fail at the first unmap, inside the first pool, and on the second pool.
+void partly_failed_unmap() {
+  for (int unmaps : {0, 1, 44, 80}) {
+    Memory m;
+    Pools p(2048, kSlot, Device{m});
+    p.resize(2048);
+    m.fail_unmap_after = unmaps;
+    throws<std::runtime_error>([&] { p.resize(512); }, "a failed unmap must be reported");
+    backed(p, m, 512);
+    m.fail_unmap_after = -1;
+    throws<std::runtime_error>([&] { p.require_usable(); }, "the pools stay failed");
+    throws<std::runtime_error>([&] { p.resize(512); }, "no resize after a failed unmap, not even to the same size");
+  }
+}
+
+void given_up() {
+  Memory m;
+  Pools p(64, kSlot, Device{m});
+  p.resize(32);
+  p.require_usable();
+  p.fail();
+  throws<std::runtime_error>([&] { p.resize(64); }, "no resize once the owner gave up");
+  backed(p, m, 32);
 }
 
 void tail_goes_back_to_host() {
@@ -178,6 +206,8 @@ int main() {
     refused_growth_with_failed_rollback();
     bad_input();
     failed_unmap();
+    partly_failed_unmap();
+    given_up();
     tail_goes_back_to_host();
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "FAIL: %s\n", ex.what());

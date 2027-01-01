@@ -1598,49 +1598,51 @@ void EngineQwen4::resize_expert_cache(int slots) {
   if (!elastic_expert_cache() || slots < 16 || slots > xcache_.S)
     throw std::invalid_argument("Invalid expert cache slot count for this engine");
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  xc_pools_->require_usable();
   const int before = xc_pools_->slots();
-  if (slots == before && !xc_unstamped_) return;
+  if (slots == before) return;
   sync_streams_quiescent();
   Q4XCache& c = xcache_;
   const size_t nkeys = size_t(c.M) * 256;
-  const auto stamp_range = [&](int from, int to, unsigned long long value) {
-    const std::vector<unsigned long long> stamp(size_t(to - from), value);
-    ck(cudaMemcpy(c.stamp + from, stamp.data(), stamp.size() * sizeof(stamp[0]), cudaMemcpyHostToDevice), "xcache stamp");
-    ck(cudaStreamSynchronize(nullptr), "xcache sync");  // see the shrink below
-  };
-  if (xc_unstamped_) {  // those slots stayed backed (see the rollback below): finish stamping them
-    stamp_range(xc_unstamped_, before, 0);
-    xc_unstamped_ = 0;
-    if (slots == before) return;
-  }
+  // Every kernel that uses the cache tables runs on st_. Writing them there too keeps the writes ahead of all later
+  // kernels, also when a failed sync leaves this function while they are still queued.
   if (slots > before) {
     try {
       xc_pools_->resize(slots);
     } catch (const Q4KvOom& ex) {
       throw Q4KvRefused(std::string("expert cache growth refused: ") + ex.what());  // the previous pages are intact
     }
+    // A memset, so that no host buffer has to outlive a failed call.
+    const auto stamp_new = [&](int byte) {
+      ck(cudaMemsetAsync(c.stamp + before, byte, size_t(slots - before) * sizeof(*c.stamp), st_), "xcache stamp");
+      ck(cudaStreamSynchronize(st_), "xcache sync");
+    };
     try {
-      stamp_range(before, slots, 0);  // 0 = never used: the new slots are the first ones decode fills
+      stamp_new(0);  // 0 = never used: the new slots are the first ones decode fills
     } catch (...) {
-      // Some zeros may have arrived and the kernel would pick such a slot, so ~0 goes back before unmapping. Its sync
-      // also finishes the failed copy (same stream, in order); no kernel was launched since the streams were drained.
-      bool cleared = false;
+      // Some zeros may have arrived and the kernel would pick such a slot, so ~0 goes back before unmapping.
       try {
-        stamp_range(before, slots, ~0ull);
-        cleared = true;
+        stamp_new(0xFF);
         xc_pools_->resize(before);
       } catch (const std::exception& ex) {
+        // Either the unmap failed after ~0 was written, or ~0 is unconfirmed and the pages stay: in both cases every
+        // slot the kernel can pick is backed.
         std::fprintf(stderr, "[EngineQwen4] expert cache rollback failed: %s\n", ex.what());
-        if (!cleared) xc_unstamped_ = before;  // keep the pages: every slot the kernel could pick stays backed
+        xc_pools_->fail();
       }
       (void)cudaGetLastError();
       throw;
     }
     return;
   }
-  std::vector<int32_t> map(nkeys), owner(size_t(c.S));
-  std::vector<unsigned long long> stamp(size_t(c.S));
-  std::vector<const uint4*> e13(nkeys), e2(nkeys);
+  std::vector<int32_t>&map = xc_tables_.map, &owner = xc_tables_.owner;
+  std::vector<unsigned long long>& stamp = xc_tables_.stamp;
+  std::vector<const uint4*>&e13 = xc_tables_.e13, &e2 = xc_tables_.e2;
+  map.resize(nkeys);
+  owner.resize(size_t(c.S));
+  stamp.resize(size_t(c.S));
+  e13.resize(nkeys);
+  e2.resize(nkeys);
   ck(cudaMemcpy(map.data(), c.map, nkeys * sizeof(int32_t), cudaMemcpyDeviceToHost), "xcache map");
   ck(cudaMemcpy(owner.data(), c.owner, owner.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "xcache owner");
   ck(cudaMemcpy(stamp.data(), c.stamp, stamp.size() * sizeof(stamp[0]), cudaMemcpyDeviceToHost), "xcache stamp");
@@ -1650,15 +1652,23 @@ void EngineQwen4::resize_expert_cache(int slots) {
     e13[size_t(key)] = xc_host13_[size_t(key)];
     e2[size_t(key)] = xc_host2_[size_t(key)];
   });
-  // Pointers first: if a copy fails half-way, every pointer still leads to the right codes (nothing is unmapped yet).
-  ck(cudaMemcpy(c.eptr13, e13.data(), nkeys * sizeof(void*), cudaMemcpyHostToDevice), "xcache eptr13");
-  ck(cudaMemcpy(c.eptr2, e2.data(), nkeys * sizeof(void*), cudaMemcpyHostToDevice), "xcache eptr2");
-  ck(cudaMemcpy(c.map, map.data(), nkeys * sizeof(int32_t), cudaMemcpyHostToDevice), "xcache map");
-  ck(cudaMemcpy(c.owner, owner.data(), owner.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "xcache owner");
-  ck(cudaMemcpy(c.stamp, stamp.data(), stamp.size() * sizeof(stamp[0]), cudaMemcpyHostToDevice), "xcache stamp");
-  // A copy from pageable memory may return before it ends, and the engine streams do not wait for the default one:
-  // no kernel may read an old pointer once the slots are unmapped.
-  ck(cudaStreamSynchronize(nullptr), "xcache sync");
+  const auto upload = [&](void* dst, const auto& src, const char* what) {
+    ck(cudaMemcpyAsync(dst, src.data(), src.size() * sizeof(src[0]), cudaMemcpyHostToDevice, st_), what);
+  };
+  try {
+    // Pointers first: if a copy fails half-way, every pointer still leads to the right codes (nothing is unmapped yet).
+    upload(c.eptr13, e13, "xcache eptr13");
+    upload(c.eptr2, e2, "xcache eptr2");
+    upload(c.map, map, "xcache map");
+    upload(c.owner, owner, "xcache owner");
+    upload(c.stamp, stamp, "xcache stamp");
+    ck(cudaStreamSynchronize(st_), "xcache sync");  // no queued kernel may read an old pointer once the slots are unmapped
+  } catch (...) {
+    // The tables may now be partly new, which a later shrink cannot sort out: nothing is ever unmapped again.
+    xc_pools_->fail();
+    (void)cudaGetLastError();
+    throw;
+  }
   xc_pools_->resize(slots);
 #endif
 }

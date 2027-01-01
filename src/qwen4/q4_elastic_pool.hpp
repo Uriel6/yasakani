@@ -79,10 +79,16 @@ class Q4ElasticPools {
     return n;
   }
 
+  // Set for good by a failed unmap or map cleanup, or by an owner that no longer knows what its slot tables hold.
+  void fail() { failed_ = true; }
+  void require_usable() const {
+    if (failed_) throw std::runtime_error("CUDA expert cache failed before; reopen engine");
+  }
+
   // The caller has drained the streams, and before a shrink nothing may point at the slots being dropped.
   // A growth that does not fit leaves the previous pages and slot count.
   void resize(int slots) {
-    if (failed_) throw std::runtime_error("CUDA expert cache mapping failed before; reopen engine");
+    require_usable();
     if (slots < 0 || slots > capacity_) throw std::invalid_argument("Invalid expert cache slot count");
     std::vector<size_t> previous;
     for (const auto& p : pools_) previous.push_back(p.mapped);
@@ -108,7 +114,12 @@ class Q4ElasticPools {
       }
       throw;
     }
-    for (auto& p : pools_) trim(p, wanted(p, slots));
+    try {
+      for (auto& p : pools_) trim(p, wanted(p, slots));
+    } catch (...) {
+      slots_ = std::min(slots_, slots);  // nothing below `slots` was unmapped, so every pool still backs these
+      throw;
+    }
     slots_ = slots;
   }
 };
