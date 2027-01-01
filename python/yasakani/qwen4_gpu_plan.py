@@ -866,6 +866,13 @@ def _choose_profile_and_ctx(
     return prof, ctx, prof.weights_mib, notes
 
 
+def mtp_layer_mib(environ) -> float:
+    """VRAM of the native MTP layer (``YSKN_Q4_MTP``) at 192K, measured on a 12 GB card; 0 without it."""
+    if not environ.get("YSKN_Q4_MTP"):
+        return 0.0
+    return 184.0 if environ.get("YSKN_Q4_MTP_EXPERTS") == "host" else 472.0
+
+
 def _host_expert_layer_bytes(weights_path: Optional[str | os.PathLike[str]]) -> List[int]:
     """Code bytes per physical layer, excluding scales and shared experts."""
     try:
@@ -1139,6 +1146,10 @@ def plan_qwen4(
             if cache_env_value is None and isinstance(cache_request, int):
                 # An explicit slot count costs VRAM: cover it with more host layers (slot = the largest expert).
                 deficit_mib += cache_request * max(layer_bytes) / 256 / MIB
+            mtp_mib = mtp_layer_mib(env)
+            if mtp_mib:
+                deficit_mib += mtp_mib
+                notes.append(f"native MTP drafter: {mtp_mib:.0f} MiB of VRAM reserved (YSKN_Q4_MTP)")
             while host_mib < deficit_mib and host_n < 40:
                 host_n += 1
                 host_mib += layer_bytes[40 - host_n] / MIB

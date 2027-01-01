@@ -432,6 +432,17 @@ The logits were bit for bit the same with and without it, with the same cases as
 layers; `--loop 1` and `--loop 2`; with and without the CUDA graph; cancel, save and restore, `truncate`), 0 violations with
 `YSKN_Q4_EXPERT_CACHE_CHECK=1`. Not tested: other cards, Windows.
 
+#### Experimental: the model's own MTP layer as a drafter (`YSKN_Q4_MTP`)
+
+Qwen4-35B-A3B ships with a multi-token-prediction layer. `YSKN_Q4_MTP=<file.yskn>` loads it and uses it to draft one token per round, which the
+model verifies in a two-row step. The file is made with [`tools/convert/qwen4_mtp_convert.py`](../tools/convert/README.md#qwen4-mtp). Off by default.
+
+- The layer takes 472 MiB of VRAM, or 184 MiB with `YSKN_Q4_MTP_EXPERTS=host`
+  (its experts in pinned RAM), which was as fast in our runs. `--host-expert-layers auto` counts it.
+- Greedy text can differ from plain decode: a two-row step rounds differently from a one-row step, as with DFlash2. Sampling works, with fewer accepted drafts.
+- Conversations saved by earlier versions are not read: the state blob is now version 4. A request with images is refused while the drafter is loaded.
+- Not available with `--loop`, with DFlash2 or on HIP; the engine refuses these combinations. Not tested: Windows, other cards than an RTX 3080 Ti.
+
 #### Experimental: fewer expert-weight reads during prefill (`YSKN_Q4_PF_TILE64`)
 
 Qwen4-35B-A3B prefill (passes of more than 32 tokens) groups the (token, expert) pairs for each expert into slices of up to

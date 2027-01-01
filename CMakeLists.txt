@@ -229,6 +229,7 @@ if(YSKN_WITH_QWEN4)
     src/qwen4/q4_moe_turbo.cu
     src/qwen4/q4_moe_lnord.cu
     src/qwen4/q4_dense_turbo.cu
+    src/qwen4/q4_mtp.cu
     src/qwen4/q4_lnord_dense.cu
     src/qwen4/q4_dflash2.cu
     src/qwen4/q4_steer.cu
@@ -374,6 +375,11 @@ if(YSKN_WITH_QWEN4)
       target_compile_definitions(test_q4_qsa_ring_cuda PRIVATE NOMINMAX)
       target_compile_options(test_q4_qsa_ring_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${YSKN_Q4_GENCODE_FLAGS}>)
       target_link_libraries(test_q4_qsa_ring_cuda PRIVATE q4_core)
+      add_executable(test_q4_dense_m2_cuda EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_dense_m2_cuda.cu)
+      set_target_properties(test_q4_dense_m2_cuda PROPERTIES CUDA_ARCHITECTURES OFF)
+      target_compile_definitions(test_q4_dense_m2_cuda PRIVATE NOMINMAX)
+      target_compile_options(test_q4_dense_m2_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${YSKN_Q4_GENCODE_FLAGS}>)
+      target_link_libraries(test_q4_dense_m2_cuda PRIVATE q4_core)
       add_executable(test_q4_qsa_boundary_cuda EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_qsa_boundary_cuda.cu)
       set_target_properties(test_q4_qsa_boundary_cuda PROPERTIES CUDA_ARCHITECTURES OFF)
       target_compile_definitions(test_q4_qsa_boundary_cuda PRIVATE NOMINMAX)

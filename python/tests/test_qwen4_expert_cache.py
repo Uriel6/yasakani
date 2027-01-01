@@ -52,6 +52,16 @@ class ExpertCachePlanTests(unittest.TestCase):
         self.assertIn("expert cache: 512 slots (448.0 MiB VRAM, decode)", plan.summary())
         self.assertTrue(any("2 more expert layers" in n for n in plan.notes))
 
+    def test_auto_covers_the_mtp_layer(self):
+        base = self.make_plan().host_expert_layers
+        # 78 MiB of the 4 layers are free: 184 MiB needs one more layer, 472 MiB two more.
+        for experts, extra in (("host", 1), ("", 2)):
+            with self.subTest(experts=experts):
+                plan = self.make_plan(environ={"YSKN_Q4_MTP": "/m/mtp.yskn", "YSKN_Q4_MTP_EXPERTS": experts})
+                self.assertEqual(plan.host_expert_layers, base + extra)
+                self.assertTrue(any("native MTP" in n for n in plan.notes))
+        self.assertEqual(self.make_plan(environ={"YSKN_Q4_MTP": ""}).host_expert_layers, base)
+
     def test_auto_with_explicit_layers_adds_two(self):
         plan = self.make_plan(host_expert_layers="3", expert_cache="auto")
         self.assertEqual((plan.host_expert_layers, plan.expert_cache_slots), (5, 512))

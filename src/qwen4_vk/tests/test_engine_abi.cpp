@@ -838,7 +838,7 @@ void test_all_abi_symbols_and_build_info() {
       reinterpret_cast<const void*>(&yskn_q4_host_pinned_free),
   };
   for (const void* sym : syms) CHECK(sym != nullptr);
-  CHECK(yskn_q4_state_version() == 3);
+  CHECK(yskn_q4_state_version() == 4);
 
   const std::string bi = yskn_q4_build_info();
   CHECK(bi == yskn_q4_vk::kQ4VkBuildInfo);

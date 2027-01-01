@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare Qwen4 state after serial replay, verification and prefill of the same tokens.
 
-Only inspect v3 checkpoints saved by the current engine. Pool indices in the report
+Only inspect v4 checkpoints saved by the current engine. Pool indices in the report
 are zero-based within each component, not transformer layer numbers. A byte
 difference alone does not establish a change in the model's next prediction.
 """
@@ -18,16 +18,32 @@ import numpy as np
 from .qwen4_native import Qwen4Engine, Qwen4Error
 
 
+def _qsa_segments(prefix, layer, rot, pos):
+    """One QSA layer: a trunk layer, or the MTP layer."""
+    if rot:
+        yield f"{prefix}kv_codes{layer}", 4 * pos * 128
+        yield f"{prefix}kv_scales{layer}", 4 * pos * 8
+        yield f"{prefix}kv_sinks{layer}", 4 * 16 * 256 * 2
+        yield f"{prefix}kv_ring{layer}", 4 * 512 * 256 * 2
+        yield f"{prefix}kv_tags{layer}", 512 * 4
+    else:
+        yield f"{prefix}kv_bf16{layer}", 4 * pos * 256 * 2
+    yield f"{prefix}index{layer}", (pos // 4) * 132
+    yield f"{prefix}index_tail{layer}", 128 * 4 + 8
+
+
 def _segments(blob):
     # src/qwen4/q4_state_blob.hpp (packed Q4StateHeader) and
     # EngineQwen4::state_segments define this layout. Reject unknown versions.
-    if len(blob) < 136 or struct.unpack_from("<4sII", blob) != (b"YQ4S", 3, 136):
-        raise ValueError("expected a Qwen4 v3 checkpoint")
+    if len(blob) < 152 or struct.unpack_from("<4sII", blob) != (b"YQ4S", 4, 152):
+        raise ValueError("expected a Qwen4 v4 checkpoint")
     total, = struct.unpack_from("<Q", blob, 16)
     gdn, qsa, _, vocab, capacity, rot, ple, conv, draft, _, pos = struct.unpack_from("<11i", blob, 32)
     hybrid, host, passes = struct.unpack_from("<3i", blob, 104)
+    mtp, pending = struct.unpack_from("<2i", blob, 136)
     if (total != len(blob) or not 0 < pos <= capacity or min(gdn, qsa) < 0 or vocab <= 0
-            or ple not in (1, 2, 3) or any(x not in (0, 1) for x in (rot, conv, draft, hybrid))
+            or ple not in (1, 2, 3) or any(x not in (0, 1) for x in (rot, conv, draft, hybrid, mtp))
+            or not 0 <= pending <= (min(2, pos) if mtp else 0)
             or host != 744 + hybrid * pos * 4):
         raise ValueError("invalid checkpoint layout")
     yield "header", 12
@@ -38,6 +54,10 @@ def _segments(blob):
     yield "payload_crc", 4
     yield "configuration", 36
     yield "logits_unavailable", 4
+    yield "configuration", 4  # has_mtp
+    yield "mtp_pending", 4
+    yield "mtp_first_next", 4
+    yield "configuration", 4  # reserved
     for name, size in (("gdn_state", 32 * 128 * 128 * 4), ("gdn_conv", 8192 * 3 * 4)):
         for layer in range(gdn):
             yield f"{name}.{layer}", size
@@ -45,18 +65,12 @@ def _segments(blob):
         yield "ple_conv", 8192 * 9 * 4
     yield "ple_device_mmap" if ple == 3 else "ple_device", 8
     for layer in range(qsa):
-        if rot:
-            yield f"kv_codes.{layer}", 4 * pos * 128
-            yield f"kv_scales.{layer}", 4 * pos * 8
-            yield f"kv_sinks.{layer}", 4 * 16 * 256 * 2
-            yield f"kv_ring.{layer}", 4 * 512 * 256 * 2
-            yield f"kv_tags.{layer}", 512 * 4
-        else:
-            yield f"kv_bf16.{layer}", 4 * pos * 256 * 2
-        yield f"index.{layer}", (pos // 4) * 132
-        yield f"index_tail.{layer}", 128 * 4 + 8
+        yield from _qsa_segments("", f".{layer}", rot, pos)
     if draft:
         yield "draft_ring", 5 * 2 * 2 * 2048 * 128 * 2
+    if mtp:
+        yield from _qsa_segments("mtp_", "", rot, pos)
+        yield "mtp_rows", 2 * 8192 * 4
     if passes > 1:
         yield "loop", 4
     yield "logits", vocab * 4
@@ -149,7 +163,7 @@ def compare(engine, tokens, start, width):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Compare Qwen4 v3 checkpoints and one forced continuation against eager serial decode.",
+        description="Compare Qwen4 v4 checkpoints and one forced continuation against eager serial decode.",
         epilog="Differences are observations. Exit 0 means the report was written, not that every path matched.",
     )
     parser.add_argument("--weights", type=Path, required=True, help="Qwen4 weights container")

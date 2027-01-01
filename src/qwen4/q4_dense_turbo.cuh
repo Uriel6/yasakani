@@ -124,6 +124,18 @@ cudaError_t q4_dense_gemv_nvfp4(
     const Q4Nvfp4WeightView& w, const __half* x_h, float* y_out,
     int T, bool use_pdl, cudaStream_t stream);
 
+// Exactly two input rows, K a multiple of 1024: reads each weight once at the M=1 kernel's occupancy.
+cudaError_t q4_dense_gemv_q8_m2(
+    const Q4Q8WeightView& w, const int32_t* qx, const float* xsc, float* y_out, cudaStream_t stream);
+
+// Exactly two input rows of BF16 weights, K a multiple of 256: one matrix row per warp, as the M=1 kernel for N > 512.
+cudaError_t q4_dense_gemv_bf16_m2(const uint16_t* w, const float* x, float* y_out, int N, int K, cudaStream_t stream);
+
+// Greedy tokens of exactly two rows (K = 2048), the M=1 head kernel's loop with two inputs per weight read.
+// cta_val / cta_idx: scratch for 2 * 1024 entries.
+cudaError_t q4_lm_head_argmax_q8_m2(
+    const Q4Q8WeightView& w, const float* x_f32, float* cta_val, int32_t* cta_idx, int32_t* out_tokens, cudaStream_t stream);
+
 cudaError_t q4_dense_gemv_q8(
     const Q4Q8WeightView& w, const int32_t* qx, const float* xsc, float* y_out,
     int T, bool use_pdl, cudaStream_t stream);

@@ -12,9 +12,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // The lifecycle binary links no CUDA runtime. Its mock device has no VMM driver.
@@ -37,6 +39,13 @@ using yskn_mock_cuda::require;
 using yskn_mock_cuda::reset;
 using yskn_mock_cuda::watch_teardown;
 using nlohmann::json;
+
+// Rows the MTP layer processed (position, next token), taken from what the engine passes to the kernels.
+std::map<const int32_t*, int32_t> device_ints;
+struct MtpCall { int pos, rows; int32_t next; };  // next: token of the first row, -1 when it came by a copy
+std::vector<MtpCall> mtp_calls;
+int32_t last_embedded = -1;
+bool verify_accepts = true;
 
 struct Q4Writer {
   json meta;
@@ -248,7 +257,12 @@ namespace yskn_q4 {
 void q4_set_pdl_mask(int) {}
 int q4_get_pdl_mask() { return 0; }
 void launch_q4_f16_to_tau(const uint16_t*, float, float*, size_t, cudaStream_t) {}
-void launch_q4_embed_broadcast(const Q4Weight&, const int32_t*, float*, int, cudaStream_t) {}
+void launch_q4_embed_broadcast(const Q4Weight&, const int32_t* ids, float*, int T, cudaStream_t) {
+  const auto it = device_ints.find(ids);
+  last_embedded = T == 1 && it != device_ints.end() ? it->second : -1;
+}
+void launch_q4_mtp_rms(const float*, int, const float*, int, float, float*, int, cudaStream_t) {}
+void launch_q4_mtp_add(const float*, const float*, float*, int, cudaStream_t) {}
 void launch_q4_embed_inject_vision(float*, const uint16_t*, const int32_t*, int, int, cudaStream_t) {}
 void launch_q4_hc_norm(float const*, float const*, float*, __half*, int*, float*, int, int, int, float, cudaStream_t, uint16_t const*, float*, bool, float*) {}
 void launch_q4_hc_up_mix_mean(yskn_q4::Q4Weight const&, float const*, float const*, __half const*, float*, __half*, int, cudaStream_t, int*, float*) {}
@@ -275,7 +289,9 @@ void launch_q4_gdn_norm_gate_q8(float const*, float const*, float const*, int*, 
 void launch_q4_gdn_prefill_chunk64(float const*, float const*, float const*, float*, float const*, float const*, float*, float*, float*, float*, float*, float*, float*, float*, int, yskn_q4::Q4GdnChunkHandle const&) {}
 void launch_q4_gdn_commit_all(const float*, const float*, const float*, const float*, const float*, float*, const int32_t*, int, cudaStream_t, int) {}
 void launch_q4_gdn_conv_commit_all(const float*, float*, const int32_t*, int, cudaStream_t) {}
-void launch_q4_qsa_prep(float const*, float const*, float const*, float const*, float const*, int const*, int, int, float, float, float*, float*, float*, uint16_t*, uint16_t*, yskn_q4::Q4RotG4Layer, uint8_t*, float*, float*, int*, int*, cudaStream_t, float*, int*, int const*, int, float const*, yskn_q4::Q4QsaPrefillView) {}
+void launch_q4_qsa_prep(float const*, float const*, float const*, float const*, float const*, int const* d_pos0, int T, int, float, float, float*, float*, float*, uint16_t*, uint16_t*, yskn_q4::Q4RotG4Layer, uint8_t*, float*, float*, int*, int*, cudaStream_t, float*, int*, int const*, int, float const*, yskn_q4::Q4QsaPrefillView) {
+  mtp_calls.push_back({device_ints.at(d_pos0), T, last_embedded});  // the fixture's trunk has no attention layer
+}
 void launch_q4_qsa_concat_qkv_idx(float const*, float const*, float*, int, cudaStream_t) {}
 void launch_q4_qsa_index_select(float const*, uint8_t const*, float const*, int const*, int, int, int*, float*, cudaStream_t, int) {}
 void launch_q4_qsa_pointer(float const*, uint16_t const*, yskn_q4::Q4RotG4Layer, int, int, int, int, int, float*, cudaStream_t) {}
@@ -286,7 +302,8 @@ void launch_q4_moe_router_route(yskn_q4::Q4Weight const&, float const*, float co
 void launch_q4_moe_lnord_fused9(float const*, uint32_t const*, float const*, yskn_q4::Q4MoeLnordWeights const&, yskn_q4::Q4MoeLnordShared const*, yskn_q4::Q4MoeLnordHcDesc const*, float*, int, int, bool, yskn_q4::Q4MoeLnordWorkspace&, cudaStream_t, bool) {}
 void launch_q4_moe_nvfp4_fused9(__half const*, uint32_t const*, float const*, float const*, uint8_t const*, uint8_t const*, float const*, uint8_t const*, uint8_t const*, float const*, yskn_q4::Q4Weight const*, yskn_q4::Q4Weight const*, __half*, float*, int, int, int, int, cudaStream_t) {}
 void launch_q4_moe_nvfp4_turbo(float const*, uint32_t const*, float const*, uint8_t const*, uint8_t const*, float const*, uint8_t const*, uint8_t const*, float const*, float*, int, int, int, int, yskn_q4::Q4MoeTurboWorkspace&, cudaStream_t, int, yskn_q4::Q4MoeForcePath) {}
-void launch_q4_xcache_resolve_fill(yskn_q4::Q4XCache const&, int, uint32_t const*, cudaStream_t) {}
+void launch_q4_xcache_resolve_fill(yskn_q4::Q4XCache const&, int, uint32_t const*, cudaStream_t, int) {}
+bool q4_xcache_can_resolve(yskn_q4::Q4XCache const&, int) { return false; }
 void launch_q4_linear(yskn_q4::Q4Weight const&, float const*, __half const*, float*, int, cudaStream_t, bool) {}
 void launch_q4_quant_q8_prefill(float const*, int*, float*, int, int, cudaStream_t) {}
 void launch_q4_linear_q8_prepped(yskn_q4::Q4Weight const&, int const*, float const*, float*, int, cudaStream_t, bool) {}
@@ -333,6 +350,9 @@ cudaError_t q4_dense_gemv_lnord(yskn_q4::Q4DenseTurboWorkspace&, yskn_q4::Q4Lnor
 cudaError_t q4_dense_gemv_lnord_ext(yskn_q4::Q4LnordDenseWeightView const&, int8_t const*, float const*, float*, int, bool, cudaStream_t) { return cudaSuccess; }
 cudaError_t q4_dense_gemv_nvfp4(yskn_q4::Q4Nvfp4WeightView const&, __half const*, float*, int, bool, cudaStream_t) { return cudaSuccess; }
 cudaError_t q4_dense_gemv_q8(yskn_q4::Q4Q8WeightView const&, int const*, float const*, float*, int, bool, cudaStream_t) { return cudaSuccess; }
+cudaError_t q4_dense_gemv_q8_m2(yskn_q4::Q4Q8WeightView const&, int const*, float const*, float*, cudaStream_t) { return cudaSuccess; }
+cudaError_t q4_dense_gemv_bf16_m2(uint16_t const*, float const*, float*, int, int, cudaStream_t) { return cudaSuccess; }
+cudaError_t q4_lm_head_argmax_q8_m2(yskn_q4::Q4Q8WeightView const&, float const*, float*, int*, int*, cudaStream_t) { return cudaSuccess; }
 cudaError_t q4_dense_out_hc_lnord(yskn_q4::Q4DenseTurboWorkspace&, yskn_q4::Q4LnordDenseWeightView const&, float const*, yskn_q4::Q4HcCombineNormDesc const&, int, bool, bool, cudaStream_t) { return cudaSuccess; }
 cudaError_t q4_hc_pre_mxfp8(yskn_q4::Q4DenseTurboWorkspace&, yskn_q4::Q4Mxfp8WeightView const&, uint16_t const*, yskn_q4::Q4Mxfp8WeightView const&, float const*, __half const*, float*, __half*, float*, int, bool, bool, cudaStream_t) { return cudaSuccess; }
 cudaError_t q4_hc_pre_nvfp4(yskn_q4::Q4DenseTurboWorkspace&, yskn_q4::Q4Nvfp4WeightView const&, uint16_t const*, yskn_q4::Q4Nvfp4WeightView const&, float const*, __half const*, float*, __half*, float*, int, bool, bool, cudaStream_t) { return cudaSuccess; }
@@ -350,8 +370,11 @@ void Q4DFlash2::capture_tap(int, const float*, int, int) {}
 void Q4DFlash2::capture_tap_1stream(int, const float*, int, int) {}
 void Q4DFlash2::commit_kv(int, int, bool) {}
 void Q4DFlash2::record_commit_kv_dyn(const int32_t*, const int32_t*, cudaStream_t) {}
-void Q4DFlash2::set_int_async(int32_t*, int32_t, cudaStream_t) {}
-void Q4DFlash2::set_two_ints_async(int32_t*, int32_t, int32_t*, int32_t, cudaStream_t) {}
+void Q4DFlash2::set_int_async(int32_t* d, int32_t v, cudaStream_t) { device_ints[d] = v; }
+void Q4DFlash2::set_two_ints_async(int32_t* a, int32_t va, int32_t* b, int32_t vb, cudaStream_t) {
+  device_ints[a] = va;
+  device_ints[b] = vb;
+}
 void Q4DFlash2::set_verify_ids8_pos_async(int32_t*, const int32_t[8], int32_t*, int32_t, cudaStream_t) {}
 void Q4DFlash2::draft_block(int32_t, int, int32_t[7], const DFlashWeight&, bool) {}
 void Q4DFlash2::draft_block_async(const int32_t*, const int32_t*, int32_t*, const DFlashWeight&, bool) {}
@@ -380,6 +403,181 @@ bool Qwen4VisionEngine::encode_image_bf16(const uint16_t*, int, int, int, uint16
 bool Qwen4VisionEngine::encode_rgb_u8(const uint8_t*, int, int, int, uint16_t*, bool, cudaStream_t, std::string*) { return false; }
 }  // namespace yskn_q4
 
+
+namespace {
+// A trunk without layers and an MTP layer with NVFP4 experts: enough to follow which rows the MTP layer gets.
+void write_mtp_fixture(const std::filesystem::path& dir) {
+  std::filesystem::create_directories(dir);
+  Q4Writer w;
+  w.meta = {{"hidden_size", 2048}, {"num_layers", 0}, {"vocab_size", 128}, {"hc_count", 4}, {"hc_lowrank", 256},
+            {"rms_norm_eps", 1e-6}, {"rope_theta", 10000000.0}, {"ple_layer", -1}, {"layer_types", json::array()}};
+  auto bf16 = [](Q4Writer& f, const std::string& n, int r, int c) { f.add_tensor(n, yskn_q4::DT_BF16, {r, c}, size_t(r) * c * 2); };
+  auto f32 = [](Q4Writer& f, const std::string& n, int k) { f.add_tensor(n, yskn_q4::DT_F32, {k}, size_t(k) * 4); };
+  bf16(w, "embed", 128, 2048);
+  w.add_tensor("lm_head.q", yskn_q4::DT_Q8_32, {128, 2048}, 128u * 2048u);
+  w.add_tensor("lm_head.s", yskn_q4::DT_F16, {128, 64}, 128u * 64u * 2u);
+  f32(w, "final_hc.norm", 8192);
+  bf16(w, "final_hc.down", 256, 8192);
+  bf16(w, "final_hc.up", 4, 256);
+  w.write((dir / "model.yq4").string());
+  write_ple8((dir / "model.ple8").string());
+
+  Q4Writer m;
+  m.meta = {{"arch", "test_mtp"}};
+  for (const std::string hc : {"L40.attn_hc", "L40.mlp_hc"}) {
+    f32(m, hc + ".norm", 8192);
+    bf16(m, hc + ".down", 256, 8192);
+    bf16(m, hc + ".inj", 4, 8192);
+    bf16(m, hc + ".up", 4, 256);
+  }
+  bf16(m, "L40.qsa.qkv", 9216, 2048);
+  bf16(m, "L40.qsa.idx_qk", 640, 2048);
+  bf16(m, "L40.qsa.o", 2048, 4096);
+  for (const char* n : {"q_norm", "k_norm", "iq_norm", "ik_norm"}) f32(m, std::string("L40.qsa.") + n, 256);
+  bf16(m, "L40.moe.router", 256, 2048);
+  bf16(m, "L40.sh.gu", 1024, 2048);
+  bf16(m, "L40.sh.down", 2048, 512);
+  f32(m, "L40.sh.gate", 2048);
+  for (const char* n : {"w13", "w13_sc", "w13_outer", "w2", "w2_sc", "w2_outer"}) f32(m, std::string("L40.moe.") + n, 16);
+  f32(m, "mtp.norm_hidden", 8192);
+  f32(m, "mtp.norm_embedding", 2048);
+  bf16(m, "mtp.fc_hidden", 2048, 2048);
+  bf16(m, "mtp.fc_embedding", 2048, 2048);
+  f32(m, "mtp.final_hc.norm", 8192);
+  bf16(m, "mtp.final_hc.down", 256, 8192);
+  bf16(m, "mtp.final_hc.up", 4, 256);
+  m.write((dir / "mtp.yskn").string());
+}
+
+// 4-byte reads are the draft (or the token of a prompt or plain step), 8-byte reads the two verified tokens.
+void choose_tokens(void* dst, size_t bytes) {
+  int32_t* t = static_cast<int32_t*>(dst);
+  if (bytes == 4) t[0] = 7;
+  if (bytes == 8) { t[0] = verify_accepts ? 7 : 5; t[1] = 9; }
+}
+
+void test_mtp_rows(const std::filesystem::path& dir) {
+  write_mtp_fixture(dir);
+  reset(0, true);
+  yskn_mock_cuda::on_read = choose_tokens;
+  setenv("YSKN_Q4_MTP", (dir / "mtp.yskn").string().c_str(), 1);
+  {
+    yskn_q4::EngineQwen4 eng((dir / "model.yq4").string(), (dir / "model.ple8").string(), 4096, true, "", 1);
+    require(eng.has_mtp(), "YSKN_Q4_MTP did not load the layer");
+    for (const int prompt : {1, 2, 512, 513, 1030}) {
+      eng.reset();
+      mtp_calls.clear();
+      std::vector<int32_t> ids(prompt);
+      for (int i = 0; i < prompt; ++i) ids[i] = i % 100;
+      int32_t tok = eng.prefill(ids);
+      const std::vector<bool> accepts = {true, true, false, false, true, false, true};
+      std::vector<int32_t> all = ids;
+      for (const bool accept : accepts) {
+        verify_accepts = accept;
+        const auto r = eng.mtp_round(tok, 100, /*use_graph=*/false);
+        require(r.drafted && r.accepted == accept && r.n_tokens == (accept ? 2 : 1), "wrong MTP round result");
+        require(r.tokens[0] == (accept ? 7 : 5) && (!accept || r.tokens[1] == 9), "MTP emitted something else than the trunk");
+        all.push_back(tok);
+        if (accept) all.push_back(7);
+        tok = r.tokens[r.n_tokens - 1];
+        require(eng.position() == static_cast<int>(all.size()), "MTP committed the wrong number of rows");
+      }
+      // Continue with a second prompt while rows are pending, then one more round.
+      const std::vector<int32_t> more = {tok, 11, 12};
+      tok = eng.prefill(more);
+      all.insert(all.end(), more.begin(), more.end());
+      verify_accepts = false;
+      require(eng.mtp_round(tok, 100, false).drafted, "MTP stopped drafting after a second prompt");
+      all.push_back(tok);
+      // Every committed row but the newest one went through the layer once, in order.
+      int next = 0, checked = 0;
+      for (const MtpCall& c : mtp_calls) {
+        require(c.pos == next, "MTP row skipped, repeated or out of order");
+        if (c.next >= 0) {
+          require(c.next == all.at(size_t(c.pos) + 1), "MTP row got the wrong next token");
+          ++checked;
+        }
+        next += c.rows;
+      }
+      require(checked >= static_cast<int>(accepts.size()), "MTP next tokens were not checked");
+      require(next == static_cast<int>(all.size()) - 1, "MTP rows do not reach the committed position");
+      // Plain steps keep their rows too, so the drafter goes on after them, a saved state and a rewind.
+      auto rows_from = [&](size_t first_call, int expected) {
+        for (size_t i = first_call; i < mtp_calls.size(); ++i) {
+          const MtpCall& c = mtp_calls[i];
+          require(c.pos == expected, "MTP row skipped, repeated or out of order after a plain step or a restored state");
+          require(c.next < 0 || c.next == all.at(size_t(c.pos) + 1), "MTP row got the wrong next token after a plain step or a restored state");
+          expected += c.rows;
+        }
+        return expected;
+      };
+      size_t calls = mtp_calls.size();
+      for (int i = 0; i < 3; ++i) {
+        all.push_back(tok);
+        tok = eng.decode_one(tok, false, false);
+      }
+      std::vector<uint8_t> saved(eng.state_bytes());
+      eng.state_save(saved.data(), saved.size());
+      const auto all_saved = all;
+      const int32_t tok_saved = tok;
+      auto round = [&](bool accept) {
+        verify_accepts = accept;
+        const auto r = eng.mtp_round(tok, 100, false);
+        require(r.drafted, "MTP stopped drafting after a plain step or a restored state");
+        all.push_back(tok);
+        if (accept) all.push_back(7);
+        tok = r.tokens[r.n_tokens - 1];
+      };
+      round(true);
+      round(false);
+      require(rows_from(calls, next) == static_cast<int>(all.size()) - 1, "MTP rows do not reach the position after plain steps");
+      all = all_saved;
+      tok = tok_saved;
+      calls = mtp_calls.size();
+      eng.state_restore(saved.data(), saved.size());
+      round(true);
+      round(false);
+      require(rows_from(calls, static_cast<int>(all_saved.size()) - 2) == static_cast<int>(all.size()) - 1, "MTP rows after a restored state");
+      if (prompt >= 512) {
+        eng.reset();
+        tok = eng.prefill(ids);
+        all = ids;
+        round(true);
+        round(false);
+        calls = mtp_calls.size();
+        const int keep = prompt - 3;
+        require(eng.truncate(keep), "truncate failed");
+        all.resize(keep);
+        tok = 42;
+        round(false);
+        require(rows_from(calls, mtp_calls.at(calls).pos) == keep, "MTP rows after a rewind");
+        // 1030 rewinds to the checkpoint at 1024, whose newest row is still pending; the short prompts are read again.
+        require(mtp_calls.at(calls).pos == (prompt == 1030 ? 1023 : 0), "the rewind replayed the MTP layer from the wrong row");
+      }
+      // The server's entry point: stop tokens and the token budget.
+      eng.reset();
+      tok = eng.prefill(ids);
+      verify_accepts = true;
+      int32_t out[2] = {-1, -1};
+      const int32_t stop7 = 7, stop9 = 9;
+      auto sr = eng.decode_speculative_round(tok, 1, &stop7, 1, out, 2, false);
+      require(sr.stopped && sr.n_tokens == 1 && out[0] == 7 && eng.position() == prompt + 1, "MTP went past a stop token");
+      sr = eng.decode_speculative_round(tok, 1, &stop9, 1, out, 2, false);
+      require(sr.stopped && sr.n_tokens == 2 && out[1] == 9 && sr.n_accepted == 1 && eng.position() == prompt + 3, "MTP missed the stop token of the second row");
+      sr = eng.decode_speculative_round(tok, 0, nullptr, 0, out, 2, false);
+      require(!sr.stopped && sr.n_tokens == 1 && sr.n_drafted == 0, "MTP drafted with a draft budget of 0");
+      eng.reset();
+      eng.prefill(ids);
+      require(!eng.mtp_round(3, 1, false).drafted, "MTP exceeded the token budget");
+    }
+  }
+  unsetenv("YSKN_Q4_MTP");
+  yskn_mock_cuda::on_read = nullptr;
+  require(yskn_mock_cuda::total_live() == 0, "MTP engine leaked CUDA resources");
+  std::puts("Qwen4 MTP: row bookkeeping passed");
+}
+}  // namespace
+
 int main() {
   yskn_mock_cuda::error_cb = yskn_v2_last_error;
   // EngineQwen4 intentionally catches pinned PLE cudaHostAlloc OOM and falls back to NVMe mmap.
@@ -394,6 +592,7 @@ int main() {
   test_open_and_faults(dir_bf16);
   test_open_and_faults(dir_lno);
   test_graphs_and_v2_abi(dir_bf16);
+  test_mtp_rows(fixture_dir / "q4_mtp");
 
   std::filesystem::current_path(build_dir);
   std::filesystem::remove_all(fixture_dir);

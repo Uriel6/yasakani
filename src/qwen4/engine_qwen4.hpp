@@ -1593,6 +1593,21 @@ struct SpecRoundResult {
   bool stopped = false;
 };
 
+// Benchmark only: one round of the MTP drafter, or one plain step when no draft was possible.
+struct Q4MtpRound {
+  int n_tokens = 0;
+  int32_t tokens[2] = {0, 0};
+  bool drafted = false, accepted = false, stopped = false;
+  double draft_ms = 0.0, verify_ms = 0.0;
+};
+// Benchmark only: what the reference implementation needs to repeat the drafts.
+struct Q4MtpDump {
+  std::vector<float> H;       // [rows, 8192] trunk state of every committed row
+  std::vector<int32_t> ids;   // token of every committed row
+  std::vector<float> hidden;  // [rounds, 2048] input of the LM head
+  std::vector<int32_t> pos, next, draft;  // per round: row position, its next token, the draft
+};
+
 struct LogitTile;
 
 class EngineQwen4 {
@@ -1645,6 +1660,13 @@ class EngineQwen4 {
       int32_t* out_tokens, int max_out, bool use_graph = true);
   void profile_decode(int iters = 16);
   void profile_verify_m8(int iters = 16);
+  bool has_mtp() const { return mtp_on_; }
+  // One greedy round with the MTP drafter: tok is the token at pos_, not yet processed. Emits the trunk's own argmax.
+  // Follows the sampling settings and the suppressed tokens; a stop token ends the round.
+  Q4MtpRound mtp_round(int32_t tok, int max_tokens, bool use_graph = true, const int32_t* stop_ids = nullptr, int n_stop_ids = 0);
+  bool mtp_ready() const { return mtp_ok_ && mtp_end_ == pos_ && mtp_pending_ > 0 && rope_delta_ == 0; }
+  void set_mtp_dump(Q4MtpDump* dump) { mtp_dump_ = dump; }
+  std::pair<unsigned long long, unsigned long long> expert_cache_stats();  // hits, misses; throws on a failed invariant check
   bool get_logits(std::vector<float>& out);
   bool get_selected_logits(const int32_t* token_ids, int n_tokens, float* out_logits);
   bool get_topk_logits(int k, int32_t* out_ids, float* out_vals);
@@ -1886,6 +1908,35 @@ class EngineQwen4 {
   // YSKN_Q4_HOST_EXPERT_LAYERS=N: routed-expert codes (w13_lno / w2_lno) of the last N MoE layers live in pinned,
   // mapped host RAM (one cudaHostAlloc per tensor) and the kernels read them over PCIe (zero-copy).  0 = all in VRAM.
   int host_expert_layers_ = 0;
+  bool xcache_verify_fill_ = false;  // verify rounds of 2..4 rows fill the expert cache; set with the MTP drafter
+  bool verify_dense_m2_ = false;     // two-row verify rounds use the two-row dense and LM head kernels; set with the MTP drafter
+
+  // Experimental MTP drafter (YSKN_Q4_MTP=<file>). The layer is not in layers_: no loop over the trunk may touch it.
+  // Row t of the layer takes the trunk state H_t and the token at t + 1. Rows of committed tokens only, so no rollback.
+  bool mtp_on_ = false;
+  bool mtp_ok_ = false;       // the layer has seen every committed row up to mtp_end_, except the pending ones
+  bool mtp_kv_only_ = false;  // run_decoder_layer stops after writing K, V and the indexer key
+  int mtp_end_ = 0;           // position after the last pending row; other than pos_ = someone moved the state
+  int mtp_pending_ = 0;       // 0..2 committed rows without a layer row; the newest one is in slot 1 of d_mtp_H_
+  int32_t mtp_first_next_ = 0;  // token after the older of two pending rows
+  Q4LayerWeights mtp_layer_{};
+  float *mtp_norm_hidden_ = nullptr, *mtp_norm_embedding_ = nullptr, *mtp_final_norm_ = nullptr;
+  Q4Weight mtp_fc_hidden_, mtp_fc_embedding_, mtp_final_down_, mtp_final_up_;
+  float* d_mtp_H_ = nullptr;       // [2, 8192]
+  int32_t* d_mtp_ids_ = nullptr;   // [2 + kTmax] next tokens: pending rows, then prompt rows
+  int32_t* d_mtp_pos0_ = nullptr;  // [3] positions: pending rows, prompt rows
+  int32_t* d_mtp_tok_ = nullptr;
+  cudaGraphExec_t mtp_kv_graph_ = nullptr, mtp_full_graph_ = nullptr, mtp_verify_graph_ = nullptr;
+  bool mtp_full_sparse_ = false, mtp_verify_sparse_ = false;
+  int mtp_full_gcap_ = 0, mtp_verify_gcap_ = 0;
+  Q4MtpDump* mtp_dump_ = nullptr;
+  void mtp_forward(float* d_H, const int32_t* d_next, int32_t* d_pos, int row_pos, int T, bool full, int gcap, bool prompt);
+  void mtp_prompt_rows(const int32_t* ids, int T);
+  void mtp_save_rows(int n, int32_t second_token, int end);
+  void mtp_flush_older_row(bool use_graph);
+  void mtp_plain_row(int32_t tok);
+  template <class F> void mtp_run(cudaGraphExec_t& graph, bool& g_sparse, int& g_cap, bool sparse, int gcap, bool use_graph, F&& body);
+  void mtp_set_state(int pending, int32_t first_next);
   Q4XCache xcache_{};  // experimental VRAM expert cache (YSKN_Q4_EXPERT_CACHE_SLOTS), zero = off
   size_t host_expert_bytes_ = 0;
   // Owns the pinned blocks: a member's destructor also runs when the constructor throws half-way through the load.
