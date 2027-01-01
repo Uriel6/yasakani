@@ -408,7 +408,8 @@ def kv_bytes_per_token(kv_mode: int | str = KV_ROTG4, *, loop_passes: int = 1) -
     return _rp_kv_bytes_per_token(kv_mode, loop_passes=loop_passes)
 
 
-def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: int = 1) -> float:
+def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: int = 1,
+                   environ: Optional[Mapping[str, str]] = None) -> float:
     """Total cache + O(1) recurrent state VRAM in MiB for ``max_ctx`` tokens.
 
     Includes:
@@ -420,7 +421,62 @@ def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: 
         raise ValueError(f"max_ctx must be a positive integer, got {max_ctx!r}")
     per_tok = kv_bytes_per_token(kv_mode, loop_passes=loop_passes)
     sidecar = ROTG4_SIDECAR_MIB if kv_mode in (KV_ROTG4, "rotg4") else 0.0
-    return FIXED_GDN_PLE_MIB + sidecar + (int(max_ctx) * per_tok) / MIB
+    vram = FIXED_GDN_PLE_MIB + sidecar + (int(max_ctx) * per_tok) / MIB
+    if kv_mode in (KV_ROTG4, "rotg4"):
+        vram -= kv_host_saved_vram_mib(int(max_ctx), loop_passes=loop_passes, environ=environ)
+    return vram
+
+
+# YSKN_Q4_KV_HOST (off | all | window[:W]): the RotG4 KV codes (544 B per position and QSA layer) go to pinned mapped
+# host RAM; with window, the last W positions are also kept in VRAM (544 B + a 4 B tag per slot and layer).
+KV_HOST_CODE_BYTES_PER_POS_LAYER = 544
+
+
+def kv_host_setting(environ: Optional[Mapping[str, str]] = None) -> Tuple[str, int]:
+    """("off" | "all" | "window", window positions) from YSKN_Q4_KV_HOST, same parsing as the engine."""
+    v = (os.environ if environ is None else environ).get("YSKN_Q4_KV_HOST", "")  # no strip: the engine reads it raw
+    if v in ("", "0", "off"):
+        return "off", 0
+    if v in ("1", "all"):
+        return "all", 0
+    if v.startswith("window"):
+        w = 65536
+        if len(v) > 6:
+            num = v[7:]
+            if v[6] != ":" or not num:
+                raise ValueError(f"YSKN_Q4_KV_HOST: expected window or window:<positions>, got {v!r}")
+            mult = 1024 if num[-1] in ("k", "K") else 1
+            digits = num[:-1] if mult == 1024 else num
+            if not digits or any(ch not in "0123456789" for ch in digits) or int(digits) > (1 << 30):
+                raise ValueError(f"YSKN_Q4_KV_HOST: bad window size in {v!r}")
+            w = int(digits) * mult
+        if w < 1024 or (w & (w - 1)) != 0:
+            raise ValueError(f"YSKN_Q4_KV_HOST: the window must be a power of two >= 1024, got {v!r}")
+        return "window", w
+    raise ValueError(f"YSKN_Q4_KV_HOST must be off, all or window[:<positions>], got {v!r}")
+
+
+def _qsa_layers(loop_passes: int) -> int:
+    n = max(1, int(loop_passes or 1))
+    return 10 + 4 * (n - 1)
+
+
+def kv_host_saved_vram_mib(max_ctx: int, *, loop_passes: int = 1, environ: Optional[Mapping[str, str]] = None) -> float:
+    mode, win = kv_host_setting(environ)
+    if mode == "off" or (mode == "window" and win >= max_ctx):
+        return 0.0
+    layers = _qsa_layers(loop_passes)
+    saved = layers * KV_HOST_CODE_BYTES_PER_POS_LAYER * int(max_ctx)
+    if mode == "window":
+        saved -= layers * (KV_HOST_CODE_BYTES_PER_POS_LAYER + 4) * int(win)
+    return saved / MIB
+
+
+def kv_host_pinned_mib(max_ctx: int, *, loop_passes: int = 1, environ: Optional[Mapping[str, str]] = None) -> float:
+    mode, win = kv_host_setting(environ)
+    if mode == "off" or (mode == "window" and win >= max_ctx):
+        return 0.0
+    return _qsa_layers(loop_passes) * KV_HOST_CODE_BYTES_PER_POS_LAYER * int(max_ctx) / MIB
 
 
 def cache_vram_gib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: int = 1) -> float:
@@ -464,12 +520,13 @@ def estimate_total_vram_mib(
     loop_passes: int = 1,
     ple_mode: int | str = "auto",
     ple_file_suffix: str = ".ple8",
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Tuple[float, float]:
     """Return ``(allocated_vram_mib, required_free_vram_mib_with_margin)``."""
     overhead, margin, _ = _runtime_and_margin_mib(total_vram_mib, os_name=os_name)
     alloc = (
         float(weights_mib)
-        + cache_vram_mib(max_ctx, kv_mode=kv_mode, loop_passes=loop_passes)
+        + cache_vram_mib(max_ctx, kv_mode=kv_mode, loop_passes=loop_passes, environ=environ)
         + addon_vram_mib(
             drafter=drafter,
             vision=vision,
@@ -726,16 +783,28 @@ def _choose_profile_and_ctx(
     loop_passes: int = 1,
     ple_mode: int | str = "auto",
     ple_file_suffix: str = ".ple8",
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Qwen4WeightProfile, int, float, List[str]]:
     notes: List[str] = []
     loop_n = normalize_loop_passes(loop_passes)
+
+    def fits_with_host_kv(weights_mib: float, ctx: int) -> bool:
+        """``max_context_for_vram`` counts the whole KV in VRAM: with YSKN_Q4_KV_HOST, ``ctx`` may still fit."""
+        if kv_host_saved_vram_mib(ctx, loop_passes=loop_n, environ=environ) <= 0:
+            return False
+        _, need_free = estimate_total_vram_mib(
+            weights_mib, ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
+            total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
+            ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
+        )
+        return need_free <= free_vram_mib
 
     if weights_bytes is not None:
         prof = infer_profile_from_weights_bytes(weights_bytes)
         w_mib = float(weights_bytes) / MIB
         if requested_ctx is not None:
             alloc, req_free = estimate_total_vram_mib(
-                w_mib, requested_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
+                w_mib, requested_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
                 ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
@@ -750,9 +819,11 @@ def _choose_profile_and_ctx(
             total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
             ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
         )
+        if ctx < min_ctx and fits_with_host_kv(w_mib, min_ctx):
+            ctx = min_ctx
         if ctx < min_ctx:
             _, need = estimate_total_vram_mib(
-                w_mib, min_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
+                w_mib, min_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
                 ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
@@ -768,7 +839,7 @@ def _choose_profile_and_ctx(
         w_mib = prof.weights_mib
         if requested_ctx is not None:
             _, req_free = estimate_total_vram_mib(
-                w_mib, requested_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
+                w_mib, requested_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
                 ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
@@ -783,9 +854,11 @@ def _choose_profile_and_ctx(
             total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
             ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
         )
+        if ctx < min_ctx and fits_with_host_kv(w_mib, min_ctx):
+            ctx = min_ctx
         if ctx < min_ctx:
             _, need = estimate_total_vram_mib(
-                w_mib, min_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
+                w_mib, min_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
                 ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
@@ -811,10 +884,15 @@ def _choose_profile_and_ctx(
             candidates.append((prof, ctx))
 
     if not candidates:
+        need_ctx = int(requested_ctx or min_ctx)
+        candidates = [(p, need_ctx) for p in map(PROFILES.__getitem__, PROFILE_ORDER)
+                      if fits_with_host_kv(p.weights_mib, need_ctx)]
+
+    if not candidates:
         p4 = PROFILES["P4"]
         need_ctx = requested_ctx or min_ctx
         _, need = estimate_total_vram_mib(
-            p4.weights_mib, need_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
+            p4.weights_mib, need_ctx, kv_mode=kv_mode, environ=environ, drafter=drafter, vision=vision,
             total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
             ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
         )
@@ -1105,16 +1183,25 @@ def plan_qwen4(
             loop_passes=loop_n,
             ple_mode=ple_plan.mode_name,
             ple_file_suffix=ple_plan.file_suffix,
+            environ=environ,
         )
         notes.extend(vram_notes)
         overhead_mib, _, tight = _runtime_and_margin_mib(vram_total_mib, os_name=os_name)
 
-    # Apply the CLI's existing manifest limit before calculating the minimum N.
+    # Apply the CLI's existing manifest limit before calculating the minimum N and the pinned host RAM.
     # Do not feed it into the original profile/context selection policy.
-    if (host_env_value is None and host_request != "off" and max_ctx is None
+    _kvh_mode, _kvh_win = kv_host_setting(environ)
+    if (((host_env_value is None and host_request != "off") or _kvh_mode != "off") and max_ctx is None
             and _host_expert_ctx_cap is not None and _host_expert_ctx_cap > 0):
         chosen_ctx = min(chosen_ctx, _host_expert_ctx_cap)
-    c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n)
+    c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n, environ=environ)
+    # Only the RotG4 KV codes can live in host RAM.
+    _kvh_pinned = (kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n, environ=environ)
+                   if kv_code in (KV_ROTG4, "rotg4") else 0.0)
+    if _kvh_pinned > 0:
+        notes.append(f"KV host: RotG4 KV codes in pinned host RAM ({_kvh_pinned:.0f} MiB)"
+                     + (f", last {_kvh_win} positions also in VRAM" if _kvh_mode == "window" else "")
+                     + f", {kv_host_saved_vram_mib(chosen_ctx, loop_passes=loop_n, environ=environ):.0f} MiB of VRAM saved")
     a_mib = addon_vram_mib(
         drafter=drafter,
         vision=resident_vision,
@@ -1143,7 +1230,7 @@ def plan_qwen4(
         layer_bytes = _host_expert_layer_bytes(weights_path)
         if host_request == "auto":
             _, required_free_mib = estimate_total_vram_mib(
-                w_mib, chosen_ctx, kv_mode=kv_code, drafter=drafter, vision=resident_vision,
+                w_mib, chosen_ctx, kv_mode=kv_code, environ=environ, drafter=drafter, vision=resident_vision,
                 total_vram_mib=vram_total_mib, os_name=os_name, loop_passes=loop_n,
             )
             host_free_mib = vram_free_mib if _host_expert_free_mib is None else _host_expert_free_mib
@@ -1200,13 +1287,19 @@ def plan_qwen4(
                              f"({cache_request} asked)")
             cache_mib = cache_slots * max(layer_bytes[40 - host_n:]) / 256 / MIB
         if host_n > 0:
-            pinned_mib = host_mib + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0)
+            pinned_mib = host_mib + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0) + _kvh_pinned
             if ram_avail_mib is None or pinned_mib + 2048 > ram_avail_mib:
                 available = f"{ram_avail_mib:.1f}" if ram_avail_mib is not None else "unknown"
                 raise Qwen4PlanError(
                     f"needs {pinned_mib:.1f} MiB of pinned host RAM, {available} available"
                 )
             notes = [note for note in notes if "trying anyway" not in note]
+    if (_kvh_pinned > 0 and ram_avail_mib is not None
+            and (host_env_value is not None or host_n == 0)):
+        # The check above only runs when the planner itself puts expert layers in host RAM.
+        pinned_mib = _kvh_pinned + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0)
+        if pinned_mib + 2048 > ram_avail_mib:
+            raise Qwen4PlanError(f"needs {pinned_mib:.1f} MiB of pinned host RAM, {ram_avail_mib:.1f} available")
     if host_env_value is not None and cache_env_value is None and isinstance(cache_request, int) and host_n > 0:
         # Host layers fixed by YSKN_Q4_HOST_EXPERT_LAYERS: the slots are not budgeted (as with the layers themselves).
         cache_slots = min(cache_request, host_n * 256)
@@ -1390,6 +1483,7 @@ def plan_qwen4_auto_draft(
                     loop_passes=plan.loop_passes,
                     ple_mode=plan.ple.mode_name,
                     ple_file_suffix=plan.ple.file_suffix,
+                    environ=environ,
                 )
                 if req_with_margin <= cushioned_free + 1e-6:
                     plan.vram_free_gib = round(float(eff_free) / 1024.0, 2)

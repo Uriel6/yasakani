@@ -48,6 +48,10 @@ struct MtpCall { int pos, rows; int32_t next; };  // next: token of the first ro
 std::vector<MtpCall> mtp_calls;
 int32_t last_embedded = -1;
 bool verify_accepts = true;
+// KV host window launches, recorded by the mocked launchers below.
+int kv_window_resets = 0;
+struct KvWindowFill { yskn_q4::Q4RotG4Layer layer; int p0, p1; };
+std::vector<KvWindowFill> kv_window_fills;
 
 struct Q4Writer {
   json meta;
@@ -115,7 +119,19 @@ void write_ple8(const std::string& path) {
   require(out.good(), "could not write PLE8 fixture");
 }
 
-void write_model_dir(const std::filesystem::path& dir, bool use_lnord_head) {
+// One QSA layer with placeholder tensors: the mock kernels never read the weights.
+void add_qsa_layer(Q4Writer& w) {
+  for (const char* n : {"attn_hc.down", "attn_hc.inj", "attn_hc.up", "mlp_hc.down", "mlp_hc.inj", "mlp_hc.up",
+                        "qsa.qkv_idx", "qsa.o", "moe.router", "sh.gu", "sh.down"}) {
+    w.add_tensor(std::string("L0.") + n, yskn_q4::DT_BF16, {1, 1}, 2u);
+  }
+  for (const char* n : {"attn_hc.norm", "mlp_hc.norm", "qsa.q_norm", "qsa.k_norm", "qsa.iq_norm", "qsa.ik_norm",
+                        "sh.gate", "moe.w13", "moe.w13_sc", "moe.w13_outer", "moe.w2", "moe.w2_sc", "moe.w2_outer"}) {
+    w.add_tensor(std::string("L0.") + n, yskn_q4::DT_F32, {1}, 4u);
+  }
+}
+
+void write_model_dir(const std::filesystem::path& dir, bool use_lnord_head, bool qsa_layer = false) {
   std::filesystem::create_directories(dir);
   Q4Writer w;
   w.meta = {
@@ -129,6 +145,11 @@ void write_model_dir(const std::filesystem::path& dir, bool use_lnord_head) {
       {"ple_layer", -1},
       {"layer_types", json::array()},
   };
+  if (qsa_layer) {
+    w.meta["num_layers"] = 1;
+    w.meta["layer_types"] = json::array({1});
+    add_qsa_layer(w);
+  }
   w.add_tensor("embed", yskn_q4::DT_BF16, {128, 2048}, 128u * 2048u * 2u);
   if (use_lnord_head) {
     // Exercises upload_f16_as_tau() RAII cleanup on injected alloc failure.
@@ -362,6 +383,55 @@ void test_half_done_block(const std::filesystem::path& dir) {
   std::puts("Qwen4: truncate after a half-done prefill block reports the unusable state");
 }
 
+void test_kv_host_window(const std::filesystem::path& dir) {
+  constexpr int kWin = 1024, kCtx = 4096, kPrompt = 2000;
+  reset();
+  yskn_mock_cuda::set_env("YSKN_Q4_KV_HOST", "window:1024");
+  auto eng = std::make_unique<yskn_q4::EngineQwen4>((dir / "model.yq4").string(), (dir / "model.ple8").string(), kCtx,
+                                                    true, "", 3);
+  yskn_mock_cuda::set_env("YSKN_Q4_KV_HOST", nullptr);
+  kv_window_resets = 0;
+  kv_window_fills.clear();
+
+  (void)eng->prefill(std::vector<int32_t>(kPrompt, 1));
+  require(eng->position() == kPrompt, "prefill longer than the KV window failed");
+  require(kv_window_resets == 0 && kv_window_fills.empty(), "prefill refilled the KV window");
+  std::vector<uint8_t> state(eng->state_bytes());
+  (void)eng->state_save(state.data(), state.size());
+
+  eng->reset();
+  require(eng->position() == 0, "reset did not rewind");
+  require(kv_window_resets == 1 && kv_window_fills.size() == 1, "reset did not empty the KV window");
+  require(kv_window_fills[0].p0 == 0 && kv_window_fills[0].p1 == 0, "reset copied positions into the KV window");
+
+  const yskn_q4::Q4RotG4Layer& r = kv_window_fills[0].layer;
+  require(r.win == kWin && r.max_ctx == kCtx, "wrong KV window geometry");
+  const auto is_kind = [](const void* p, Kind kind) {
+    const auto it = yskn_mock_cuda::live.find(const_cast<void*>(p));
+    return it != yskn_mock_cuda::live.end() && it->second.kind == kind;
+  };
+  for (const void* p : {static_cast<const void*>(r.kp), static_cast<const void*>(r.vp), static_cast<const void*>(r.ks),
+                        static_cast<const void*>(r.vs)}) {
+    require(is_kind(p, Kind::pinned), "KV codes are not in pinned host RAM");
+  }
+  for (const void* p : {static_cast<const void*>(r.wkp), static_cast<const void*>(r.wvp), static_cast<const void*>(r.wks),
+                        static_cast<const void*>(r.wvs), static_cast<const void*>(r.wtag)}) {
+    require(is_kind(p, Kind::device), "KV window is not in VRAM");
+  }
+
+  eng->state_restore(state.data(), state.size());
+  require(eng->position() == kPrompt, "state_restore lost the position");
+  require(kv_window_resets == 2 && kv_window_fills.size() == 2, "state_restore did not refill the KV window");
+  require(kv_window_fills[1].p0 == kPrompt - kWin && kv_window_fills[1].p1 == kPrompt,
+          "state_restore refilled the wrong positions");
+
+  watch_teardown();
+  eng.reset();
+  require(yskn_mock_cuda::total_live() == 0, "KV host window leaked CUDA resources");
+  reset();
+  std::puts("Qwen4: KV host window prefill, reset and state_restore passed");
+}
+
 }  // namespace
 
 // No-op stubs for Qwen4 CUDA kernel / subsystem TUs (ZERO .cu files / ZERO libcudart).
@@ -409,6 +479,10 @@ void launch_q4_qsa_index_select(float const*, uint8_t const*, float const*, int 
 void launch_q4_qsa_pointer(float const*, uint16_t const*, yskn_q4::Q4RotG4Layer, int, int, int, int, int, float*, cudaStream_t) {}
 void launch_q4_qsa_attn(float const*, float const*, uint16_t const*, uint16_t const*, yskn_q4::Q4RotG4Layer, int const*, int const*, int, int, float*, float*, float*, float*, __half*, cudaStream_t, uint16_t*, uint16_t*, int, uint32_t*, bool, yskn_q4::Q4QsaRingSnapshot, yskn_q4::Q4QsaPrefillView) {}
 void launch_q4_qsa_rotg4_snap_all(yskn_q4::Q4QsaVerifyMeta const*, int const*, int, cudaStream_t, int) {}
+void launch_q4_rotg4_window_reset(const Q4RotG4Layer&, cudaStream_t) { ++kv_window_resets; }
+void launch_q4_rotg4_window_fill(const Q4RotG4Layer& r, int p0, int p1, cudaStream_t) {
+  kv_window_fills.push_back({r, p0, p1});
+}
 void launch_q4_qsa_restore_all(const Q4QsaVerifyMeta*, const int32_t*, const int32_t*, int, cudaStream_t, int) {}
 void launch_q4_moe_router_route(yskn_q4::Q4Weight const&, float const*, float const*, float*, uint32_t*, float*, float*, int, int, int, int, cudaStream_t, int8_t const*, int8_t*, float*, int*, int*, int*, int*, uint32_t*) {}
 void launch_q4_moe_lnord_fused9(float const*, uint32_t const*, float const*, yskn_q4::Q4MoeLnordWeights const&, yskn_q4::Q4MoeLnordShared const*, yskn_q4::Q4MoeLnordHcDesc const*, float*, int, int, bool, yskn_q4::Q4MoeLnordWorkspace&, cudaStream_t, bool) {}
@@ -706,12 +780,15 @@ int main() {
   write_model_dir(dir_lno, /*use_lnord_head=*/true);
   const auto dir_host = fixture_dir / "q4_host_layer";
   write_host_layer_model_dir(dir_host);
+  const auto dir_qsa = fixture_dir / "q4_qsa";
+  write_model_dir(dir_qsa, /*use_lnord_head=*/false, /*qsa_layer=*/true);
 
   test_open_and_faults(dir_bf16);
   test_open_and_faults(dir_lno);
   test_graphs_and_v2_abi(dir_bf16);
   test_half_done_block(dir_host);
   test_mtp_rows(fixture_dir / "q4_mtp");
+  test_kv_host_window(dir_qsa);
 
   std::filesystem::current_path(build_dir);
   std::filesystem::remove_all(fixture_dir);
