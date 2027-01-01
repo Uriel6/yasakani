@@ -52,6 +52,48 @@ class ExpertCachePlanTests(unittest.TestCase):
         self.assertIn("expert cache: 512 slots (448.0 MiB VRAM, decode)", plan.summary())
         self.assertTrue(any("2 more expert layers" in n for n in plan.notes))
 
+    def test_auto_covers_the_prefill_block_buffers(self):
+        # 224 MiB staging layer plus 32 KiB for each row above 512: 336 MiB at 4096, 272 at 2048, 240 at 1024.
+        # The deficit is 718 MiB, 178 less than the 4 layers without blocks, so each size needs one more layer.
+        for block in ("1024", "2048", "4096"):
+            with self.subTest(block=block):
+                plan = self.make_plan(expert_cache="auto", environ={"YSKN_Q4_PF_BLOCK": block})
+                self.assertEqual((plan.host_expert_layers, plan.expert_cache_slots), (7, 512))
+                self.assertTrue(any("prefill blocks" in n for n in plan.notes))
+
+    def test_prefill_block_reserve_is_exact(self):
+        layers = [224 * 1024 * 1024] * 40
+        for block, mib in (("1024", 240), ("2048", 272), ("4096", 336)):
+            self.assertEqual(qplan.prefill_block_mib({"YSKN_Q4_PF_BLOCK": block}, layers, 8192), mib)
+
+    def test_no_prefill_block_reserve_when_blocks_cannot_form(self):
+        base = self.make_plan().to_env()
+        for value in ("", "0", "512", "4096x", "8192"):
+            with self.subTest(value=value):
+                self.assertEqual(self.make_plan(environ={"YSKN_Q4_PF_BLOCK": value}).to_env(), base)
+        on = {"YSKN_Q4_PF_BLOCK": "4096"}
+        layers = [224 * 1024 * 1024] * 40
+        self.assertEqual(qplan.prefill_block_mib(on, layers, 1024), 0)  # no prompt reaches 1025 tokens
+        self.assertGreater(qplan.prefill_block_mib(on, layers, 1025), 0)
+        self.assertEqual(qplan.prefill_block_mib(on, layers, 8192, drafter="dflash2-q8"), 0)
+        self.assertEqual(qplan.prefill_block_mib(on, layers, 8192, loop_passes=2), 0)
+        # Everything fits in VRAM: no host layers, so the option must not create any.
+        self.assertEqual(self.make_plan(vram_free_mib=20000, environ=on).host_expert_layers, 0)
+
+    def test_prefill_block_value_is_read_as_the_engine_reads_it(self):
+        # The same values as pf_block_parse in src/qwen4/tests/test_q4_prefill_chunk.cpp: only the plain decimal
+        # 1024, 2048 and 4096 turn blocks on, so a sign, a space or a leading zero reserves nothing.
+        layers = [224 * 1024 * 1024] * 40
+        for value in ("1024", "2048", "4096"):
+            with self.subTest(value=value):
+                self.assertGreater(qplan.prefill_block_mib({"YSKN_Q4_PF_BLOCK": value}, layers, 8192), 0)
+        base = self.make_plan().to_env()
+        for value in ("02048", "+2048", "-2048", " 2048", "2048 ", "2048.0", "0x800"):
+            with self.subTest(value=value):
+                env = {"YSKN_Q4_PF_BLOCK": value}
+                self.assertEqual(qplan.prefill_block_mib(env, layers, 8192), 0)
+                self.assertEqual(self.make_plan(environ=env).to_env(), base)
+
     def test_auto_with_explicit_layers_adds_two(self):
         plan = self.make_plan(host_expert_layers="3", expert_cache="auto")
         self.assertEqual((plan.host_expert_layers, plan.expert_cache_slots), (5, 512))

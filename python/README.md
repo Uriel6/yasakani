@@ -494,6 +494,9 @@ The output is meant to be bit-identical to the default order; `bench/qwen4_quali
 both (it needs `YSKN_Q4_HOST_EXPERT_LAYERS`). Measured on an RTX 3080 Ti (Linux) with 16 host layers and 512 cache slots: 32768 tokens
 in 10.6 s instead of 14.9 s, 4100 in 1.16 s instead of 1.71 s, with 336 MiB more VRAM and identical output.
 
+`--host-expert-layers auto` counts these buffers when it chooses how many layers go to host RAM. With a fixed number of layers,
+leave that memory free yourself.
+
 ## The server
 
 ```bat
