@@ -1849,6 +1849,9 @@ void EngineQwen4::resize_expert_cache(int slots) {
   const int before = xc_pools_->slots();
   if (slots == before) return;
   sync_streams_quiescent();
+  // Captured verify graphs contain the choice of filling the slots, which depends on how many are backed (16 per row, up
+  // to 4 rows).
+  if (std::min(before / 16, 4) != std::min(slots / 16, 4)) destroy_graph();
   Q4XCache& c = xcache_;
   const size_t nkeys = size_t(c.M) * 256;
   // Every kernel that uses the cache tables runs on st_. Writing them there too keeps the writes ahead of all later
@@ -3380,7 +3383,8 @@ void EngineQwen4::run_decoder_layer(
                              );
   if (pf_prof) g_pf_prof.mark_b(st_);
   if (pf_prof) g_pf_prof.host_layer = xcache_.S > 0 && lid >= xcache_.L0 && lid < L_;
-  const bool xc_verify = verify_m8 && T > 1 && xcache_verify_fill_ && lw.moe_lnord.w13_eptr_mt != nullptr && q4_xcache_can_resolve(xcache_, T);
+  const bool xc_verify = verify_m8 && T > 1 && xcache_verify_fill_ && lw.moe_lnord.w13_eptr_mt != nullptr && q4_xcache_can_resolve(xcache_, T) &&
+                         expert_cache_slots() >= 16 * T;  // a resizable cache backs fewer slots than xcache_.S
   if ((T == 1 || xc_verify) && xcache_.S > 0 && lid >= xcache_.L0 && lid < L_ && lw.moe_is_lnord) {
     if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_XCACHE, st_);
     launch_q4_xcache_resolve_fill(xcache_, lid - xcache_.L0, d_eid_, st_, T);

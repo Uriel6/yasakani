@@ -408,7 +408,8 @@ curl -H "Authorization: Bearer $KEY" -d '{"slots": 2048}' http://127.0.0.1:8765/
 
 It answers the slots and bytes in VRAM (`{}` only reports them). 409 means that a request is running or that the server uses
 `--parallel`: nothing changed, try again. 507 means that the VRAM is not free: the previous size keeps working. The conversation
-and the generated text do not depend on the size. New slots start empty and generation fills them. The engine leaves no VRAM
+and the generated text do not depend on the size. New slots start empty and generation fills them. A verify round of the MTP drafter
+(2 rows) fills them only while 32 or more are loaded, as with a fixed cache. The engine leaves no VRAM
 margin of its own: ask for a size that leaves room for the other programs on the card. The endpoint uses the same key as the rest of
 the API: a server without `--api-key` accepts a resize from anyone who can reach its port.
 

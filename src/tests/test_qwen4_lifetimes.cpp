@@ -134,6 +134,8 @@ bool verify_accepts = true;
 int kv_window_resets = 0;
 struct KvWindowFill { yskn_q4::Q4RotG4Layer layer; int p0, p1; };
 std::vector<KvWindowFill> kv_window_fills;
+// Rows of each expert cache resolve launch (a captured graph launches its stubs only while it is captured).
+std::vector<int> resolve_rows;
 
 struct Q4Writer {
   json meta;
@@ -945,10 +947,12 @@ void launch_q4_moe_router_route(yskn_q4::Q4Weight const&, float const*, float co
 void launch_q4_moe_lnord_fused9(float const*, uint32_t const*, float const*, yskn_q4::Q4MoeLnordWeights const&, yskn_q4::Q4MoeLnordShared const*, yskn_q4::Q4MoeLnordHcDesc const*, float*, int, int, bool, yskn_q4::Q4MoeLnordWorkspace&, cudaStream_t, bool) {}
 void launch_q4_moe_nvfp4_fused9(__half const*, uint32_t const*, float const*, float const*, uint8_t const*, uint8_t const*, float const*, uint8_t const*, uint8_t const*, float const*, yskn_q4::Q4Weight const*, yskn_q4::Q4Weight const*, __half*, float*, int, int, int, int, cudaStream_t) {}
 void launch_q4_moe_nvfp4_turbo(float const*, uint32_t const*, float const*, uint8_t const*, uint8_t const*, float const*, uint8_t const*, uint8_t const*, float const*, float*, int, int, int, int, yskn_q4::Q4MoeTurboWorkspace&, cudaStream_t, int, yskn_q4::Q4MoeForcePath) {}
-void launch_q4_xcache_resolve_fill(yskn_q4::Q4XCache const&, int, uint32_t const*, cudaStream_t stream, int) {
+void launch_q4_xcache_resolve_fill(yskn_q4::Q4XCache const&, int, uint32_t const*, cudaStream_t stream, int T) {
+  resolve_rows.push_back(T);
   if (on_resolve) on_resolve(stream);
 }
-bool q4_xcache_can_resolve(yskn_q4::Q4XCache const&, int) { return false; }
+// Same rule as the real launcher (q4_moe_lnord.cu).
+bool q4_xcache_can_resolve(yskn_q4::Q4XCache const& c, int T) { return (T >= 1 && T <= 4) && c.S >= 16 * T; }
 void launch_q4_linear(yskn_q4::Q4Weight const&, float const*, __half const*, float*, int, cudaStream_t, bool) {}
 void launch_q4_quant_q8_prefill(float const*, int*, float*, int, int, cudaStream_t) {}
 void launch_q4_linear_q8_prepped(yskn_q4::Q4Weight const&, int const*, float const*, float*, int, cudaStream_t, bool) {}
@@ -1053,11 +1057,16 @@ namespace {
 // A trunk without layers and an MTP layer with NVFP4 experts: enough to follow which rows the MTP layer gets.
 void write_mtp_layer(const std::filesystem::path& dir);
 
-void write_mtp_fixture(const std::filesystem::path& dir) {
+void write_mtp_fixture(const std::filesystem::path& dir, bool moe_layer = false) {
   std::filesystem::create_directories(dir);
   Q4Writer w;
   w.meta = {{"hidden_size", 2048}, {"num_layers", 0}, {"vocab_size", 128}, {"hc_count", 4}, {"hc_lowrank", 256},
             {"rms_norm_eps", 1e-6}, {"rope_theta", 10000000.0}, {"ple_layer", -1}, {"layer_types", json::array()}};
+  if (moe_layer) {
+    w.meta["num_layers"] = 1;
+    w.meta["layer_types"] = json::array({0});
+    add_moe_layer(w);
+  }
   auto bf16 = [](Q4Writer& f, const std::string& n, int r, int c) { f.add_tensor(n, yskn_q4::DT_BF16, {r, c}, size_t(r) * c * 2); };
   auto f32 = [](Q4Writer& f, const std::string& n, int k) { f.add_tensor(n, yskn_q4::DT_F32, {k}, size_t(k) * 4); };
   bf16(w, "embed", 128, 2048);
@@ -1271,6 +1280,57 @@ void test_mtp_kv_host(const std::filesystem::path& dir) {
   std::puts("Qwen4 MTP + KV host: reset, state_restore and truncate passed");
 }
 
+// MTP with the resizable expert cache, and with host KV on top: a verify round (2 rows, up to 16 experts) may fill the
+// slots only while 32 of them are backed, as with a fixed cache, whatever the captured graphs saw before a resize.
+void test_mtp_elastic_cache(const std::filesystem::path& dir, const char* kv_host) {
+  using yskn_mock_cuda::set_env;
+  reset(0, true);
+  yskn_mock_cuda::on_read = choose_tokens;
+  fake_vmm::enabled = true;
+  set_env("YSKN_Q4_MTP", (dir / "mtp.yskn").string().c_str());
+  set_env("YSKN_Q4_KV_HOST", kv_host);
+  set_env("YSKN_Q4_HOST_EXPERT_LAYERS", "1");
+  set_env("YSKN_Q4_EXPERT_CACHE_SLOTS", "16");
+  set_env("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS", "256");
+  set_env("YSKN_Q4_EXPERT_CACHE_PREFILL", "1");
+  {
+    yskn_q4::EngineQwen4 eng((dir / "model.yq4").string(), (dir / "model.ple8").string(), 4096, true, "", 1);
+    require(eng.has_mtp() && eng.elastic_expert_cache(), "MTP and the resizable cache did not load together");
+    int32_t tok = eng.prefill(std::vector<int32_t>(2000, 1));
+    // Rows of the resolve launches of one round, graphs on.
+    const auto round = [&] {
+      resolve_rows.clear();
+      require(eng.mtp_round(tok, 100, /*use_graph=*/true).drafted, "MTP stopped drafting with the resizable cache");
+      return std::count(resolve_rows.begin(), resolve_rows.end(), 2);
+    };
+    require(round() == 0, "a verify round filled a cache with 16 backed slots");
+    eng.resize_expert_cache(200);
+    require(round() == 1, "the verify graph was not captured again after the growth");
+    eng.resize_expert_cache(16);
+    require(round() == 0, "a verify round filled the cache after the shrink");
+    eng.resize_expert_cache(32);
+    require(round() == 1, "32 backed slots must let a verify round fill them");
+    std::vector<uint8_t> saved(eng.state_bytes());
+    eng.state_save(saved.data(), saved.size());
+    eng.resize_expert_cache(16);
+    eng.state_restore(saved.data(), saved.size());
+    require(round() == 0, "a restored state brought back the old slot count");
+    require(eng.truncate(eng.position() - 3), "truncate failed with MTP and the resizable cache");
+    eng.resize_expert_cache(200);
+    require(round() == 1, "a verify round did not fill the cache after a rewind and a growth");
+    require(eng.expert_cache_slots() == 200 && eng.expert_cache_mapped_bytes() == fake_vmm::mapped_bytes(), "wrong mapping");
+    watch_teardown();
+  }
+  for (const char* name : {"YSKN_Q4_MTP", "YSKN_Q4_KV_HOST", "YSKN_Q4_HOST_EXPERT_LAYERS", "YSKN_Q4_EXPERT_CACHE_SLOTS",
+                           "YSKN_Q4_EXPERT_CACHE_MAX_SLOTS", "YSKN_Q4_EXPERT_CACHE_PREFILL"})
+    set_env(name, nullptr);
+  fake_vmm::enabled = false;
+  yskn_mock_cuda::on_read = nullptr;
+  require(yskn_mock_cuda::total_live() == 0 && fake_vmm::resident.empty() && fake_vmm::reserved.empty(),
+          "MTP with the resizable cache leaked resources");
+  reset();
+  std::printf("Qwen4 MTP + elastic cache%s: shrink, growth, restore and truncate passed\n", kv_host ? " + KV host" : "");
+}
 }  // namespace
 
 int main() {
@@ -1301,6 +1361,10 @@ int main() {
   test_mtp_rows(fixture_dir / "q4_mtp");
   test_kv_host_window(dir_qsa);
   test_mtp_kv_host(fixture_dir / "q4_mtp");
+  const auto dir_mtp_moe = fixture_dir / "q4_mtp_moe";
+  write_mtp_fixture(dir_mtp_moe, /*moe_layer=*/true);
+  test_mtp_elastic_cache(dir_mtp_moe, nullptr);
+  test_mtp_elastic_cache(dir_mtp_moe, "window:1024");
   test_expert_cache_failures(dir_moe);
 
   std::filesystem::current_path(build_dir);
