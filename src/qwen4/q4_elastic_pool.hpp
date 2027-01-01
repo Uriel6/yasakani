@@ -99,7 +99,13 @@ class Q4ElasticPools {
       failed_ = true;
       throw;
     } catch (...) {
-      for (size_t i = 0; i < pools_.size(); ++i) trim(pools_[i], previous[i]);
+      for (size_t i = 0; i < pools_.size(); ++i) {
+        try {
+          trim(pools_[i], previous[i]);
+        } catch (const std::runtime_error&) {
+          // trim has set failed_, so the next resize reports it; here the error that stopped the growth is the one to report.
+        }
+      }
       throw;
     }
     for (auto& p : pools_) trim(p, wanted(p, slots));

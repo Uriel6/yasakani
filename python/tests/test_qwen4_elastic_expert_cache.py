@@ -60,11 +60,22 @@ class BindingTests(unittest.TestCase):
 
     def test_off_by_default(self) -> None:
         dll = ElasticDll()
-        with patch.dict(os.environ), engine(dll) as eng:
+        with patch.dict(os.environ):
             os.environ.pop("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS", None)
-            self.assertFalse(eng.elastic_expert_cache)
-            self.assertRaises(Qwen4Error, eng.expert_cache_control, 512)
+            with engine(dll) as eng:
+                self.assertFalse(eng.elastic_expert_cache)
+                self.assertRaises(Qwen4Error, eng.expert_cache_control, 512)
         self.assertEqual(dll.calls, [])
+
+    def test_invalid_maximum_is_refused_without_a_cache(self) -> None:
+        # The library only reads the variable when the base cache is on, so the binding checks it like the library does.
+        for bad in ("15", "65537", "00", "-16", "2048 ", "2_048", "1e3", "0x100", "\u0662\u0660\u0664\u0668", "9" * 5000):
+            with patch.dict(os.environ, {"YSKN_Q4_EXPERT_CACHE_MAX_SLOTS": bad}):
+                with self.assertRaisesRegex(Qwen4Error, r"^Invalid YSKN_Q4_EXPERT_CACHE_MAX_SLOTS: 0 or 16\.\.65536$"):
+                    engine(ElasticDll(status_rc=-4))
+        for good in ("", "0", "16", "65536", " 2048", "\t+2048", "0016"):
+            with patch.dict(os.environ, {"YSKN_Q4_EXPERT_CACHE_MAX_SLOTS": good}), engine(ElasticDll(status_rc=-4)) as eng:
+                self.assertFalse(eng.elastic_expert_cache, good)
 
     def test_resize_and_refusal(self) -> None:
         with patch.dict(os.environ, ELASTIC), engine(ElasticDll()) as eng:

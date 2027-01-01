@@ -1845,6 +1845,7 @@ class EngineQwen4 {
   std::unique_ptr<Q4CudaKv> kv_pages_;
   std::unique_ptr<Q4ElasticPools<Q4KvDevice>> xc_pools_;  // backing of xcache_.pool13/pool2 when resizable
   std::vector<const uint4*> xc_host13_, xc_host2_;        // [M*256] host address of every cached expert
+  int xc_unstamped_ = 0;  // first slot of a growth that could neither be stamped nor rolled back; 0 = none
 #endif
   int num_sms_ = 128;
   int sm_major_ = 0, sm_minor_ = 0, warp_size_ = 32;

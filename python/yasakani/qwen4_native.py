@@ -11,6 +11,7 @@ import ctypes as C
 import math
 import operator
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -956,7 +957,13 @@ class Qwen4Engine:
             raise Qwen4Error("YSKN_Q4_DYNAMIC_KV requires a dynamic-KV CUDA library")
         # True once the engine reports a cache that expert_cache_control can resize.
         self.elastic_expert_cache = False
-        elastic_requested = os.environ.get("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS", "0") not in ("", "0")
+        maximum = os.environ.get("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS", "0")
+        elastic_requested = maximum not in ("", "0")
+        if elastic_requested:
+            # The values the library accepts (strtol, base 10); it only checks them when the base cache is on.
+            number = re.fullmatch(r"[ \t\n\v\f\r]*\+?0*([0-9]{1,5})", maximum)
+            if not number or not 16 <= int(number[1]) <= 65536:
+                raise Qwen4Error("Invalid YSKN_Q4_EXPERT_CACHE_MAX_SLOTS: 0 or 16..65536")
         if elastic_requested and "yskn_q4_expert_cache_control" not in self._f:
             raise Qwen4Error("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS requires a CUDA library with a resizable expert cache")
 

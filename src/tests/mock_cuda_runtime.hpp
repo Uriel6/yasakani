@@ -55,6 +55,9 @@ inline int max_smem_optin = 101376;
 inline int can_map_host_override = -1;  // -1 = auto (!fail_acquisition)
 inline cudaStream_t launch_stream = nullptr;
 inline ErrorCallback error_cb = nullptr;
+// Fault injection for cudaMemcpy and default-stream syncs: when set, the hook's result is the call's result.
+inline cudaError_t (*on_copy)(void*, const void*, size_t, cudaMemcpyKind) = nullptr;
+inline cudaError_t (*on_default_sync)() = nullptr;
 
 inline void require(bool ok, const char* message) {
   if (!ok) {
@@ -317,7 +320,9 @@ cudaError_t cudaFreeHost(void* ptr) {
 }
 cudaError_t cudaMemset(void*, int, size_t) { return cudaSuccess; }
 cudaError_t cudaMemsetAsync(void*, int, size_t, cudaStream_t) { return cudaSuccess; }
-cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind) { return cudaSuccess; }
+cudaError_t cudaMemcpy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+  return yskn_mock_cuda::on_copy ? yskn_mock_cuda::on_copy(dst, src, bytes, kind) : cudaSuccess;
+}
 cudaError_t cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t) { return cudaSuccess; }
 cudaError_t cudaMemcpy2DAsync(
     void*, size_t, const void*, size_t, size_t, size_t, cudaMemcpyKind, cudaStream_t) {
@@ -338,6 +343,7 @@ cudaError_t cudaStreamCreateWithPriority(cudaStream_t* stream, unsigned, int) {
   return yskn_mock_cuda::create(stream, yskn_mock_cuda::Kind::stream);
 }
 cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
+  if (!stream && yskn_mock_cuda::on_default_sync) return yskn_mock_cuda::on_default_sync();
   std::lock_guard<std::mutex> lk(yskn_mock_cuda::mu);
   if (!stream) return cudaSuccess;
   auto& entry = yskn_mock_cuda::resource_locked(stream, yskn_mock_cuda::Kind::stream);

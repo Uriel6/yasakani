@@ -1099,7 +1099,8 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     c.S = std::min(std::max(16, std::atoi(xs)), c.M * 256);
     c.L0 = L_ - c.M;
     // Experimental: YSKN_Q4_EXPERT_CACHE_MAX_SLOTS=N reserves addresses for N slots and backs only the first S;
-    // resize_expert_cache changes how many between requests. c.S is then N, so captured graphs stay valid.
+    // resize_expert_cache changes how many between requests. c.S is then the larger of N and the loaded slots, so
+    // captured graphs stay valid.
     int xc_active = c.S;
     bool xc_elastic = false;
     if (const char* xm = std::getenv("YSKN_Q4_EXPERT_CACHE_MAX_SLOTS"); xm && *xm && std::strcmp(xm, "0")) {
@@ -1598,20 +1599,43 @@ void EngineQwen4::resize_expert_cache(int slots) {
     throw std::invalid_argument("Invalid expert cache slot count for this engine");
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
   const int before = xc_pools_->slots();
-  if (slots == before) return;
+  if (slots == before && !xc_unstamped_) return;
   sync_streams_quiescent();
   Q4XCache& c = xcache_;
   const size_t nkeys = size_t(c.M) * 256;
+  const auto stamp_range = [&](int from, int to, unsigned long long value) {
+    const std::vector<unsigned long long> stamp(size_t(to - from), value);
+    ck(cudaMemcpy(c.stamp + from, stamp.data(), stamp.size() * sizeof(stamp[0]), cudaMemcpyHostToDevice), "xcache stamp");
+    ck(cudaStreamSynchronize(nullptr), "xcache sync");  // see the shrink below
+  };
+  if (xc_unstamped_) {  // those slots stayed backed (see the rollback below): finish stamping them
+    stamp_range(xc_unstamped_, before, 0);
+    xc_unstamped_ = 0;
+    if (slots == before) return;
+  }
   if (slots > before) {
     try {
       xc_pools_->resize(slots);
     } catch (const Q4KvOom& ex) {
       throw Q4KvRefused(std::string("expert cache growth refused: ") + ex.what());  // the previous pages are intact
     }
-    // Stamp 0 = never used: the new slots are the first ones decode fills.
-    const std::vector<unsigned long long> stamp(size_t(slots - before), 0);
-    ck(cudaMemcpy(c.stamp + before, stamp.data(), stamp.size() * sizeof(stamp[0]), cudaMemcpyHostToDevice), "xcache stamp");
-    ck(cudaStreamSynchronize(nullptr), "xcache sync");  // see the shrink below
+    try {
+      stamp_range(before, slots, 0);  // 0 = never used: the new slots are the first ones decode fills
+    } catch (...) {
+      // Some zeros may have arrived and the kernel would pick such a slot, so ~0 goes back before unmapping. Its sync
+      // also finishes the failed copy (same stream, in order); no kernel was launched since the streams were drained.
+      bool cleared = false;
+      try {
+        stamp_range(before, slots, ~0ull);
+        cleared = true;
+        xc_pools_->resize(before);
+      } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[EngineQwen4] expert cache rollback failed: %s\n", ex.what());
+        if (!cleared) xc_unstamped_ = before;  // keep the pages: every slot the kernel could pick stays backed
+      }
+      (void)cudaGetLastError();
+      throw;
+    }
     return;
   }
   std::vector<int32_t> map(nkeys), owner(size_t(c.S));

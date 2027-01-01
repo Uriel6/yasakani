@@ -119,6 +119,19 @@ void refused_growth() {
   backed(p, m, 2048);
 }
 
+void refused_growth_with_failed_rollback() {
+  Memory m;
+  Pools p(2048, kSlot, Device{m});
+  p.resize(512);
+  m.fail_after = 2;
+  m.fail_unmap = true;
+  throws<std::bad_alloc>([&] { p.resize(2048); }, "a failed rollback must not replace the out-of-memory error");
+  backed(p, m, 512);
+  m.fail_after = -1;
+  m.fail_unmap = false;
+  throws<std::runtime_error>([&] { p.resize(2048); }, "no resize after a failed unmap");
+}
+
 void bad_input() {
   Memory m;
   Pools p(64, kSlot, Device{m});
@@ -162,6 +175,7 @@ int main() {
   try {
     resizes();
     refused_growth();
+    refused_growth_with_failed_rollback();
     bad_input();
     failed_unmap();
     tail_goes_back_to_host();

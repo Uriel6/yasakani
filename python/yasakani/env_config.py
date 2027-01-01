@@ -98,7 +98,8 @@ ENV_CATALOG: Dict[str, EnvSpec] = {
     ),
     "YSKN_Q4_EXPERT_CACHE_MAX_SLOTS": EnvSpec(
         canonical="YSKN_Q4_EXPERT_CACHE_MAX_SLOTS",
-        description="Qwen4 expert cache that can be resized while serving, up to this many slots (experimental, CUDA; 0 = off)",
+        description="Qwen4 expert cache that can be resized while serving, up to the larger of this and the loaded slots "
+                    "(experimental, CUDA; 0 = off)",
         default="0",
     ),
     "YSKN_VRAM_BUDGET_MIB": EnvSpec(
