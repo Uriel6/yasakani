@@ -8,7 +8,8 @@ variable or set it to `off` to leave allocations and reads unchanged.
 `window` also keeps the last 65536 positions in a tagged VRAM window,
 which attention reads first. Use `window:W` to choose a different size;
 W must be a power of two at least 1024. A reset empties the window and
-`state_restore` refills it. If it covers the entire context, host KV is
+`state_restore` refills it. With `YSKN_Q4_MTP`, the draft
+layer's K/V codes and window are handled the same way. If it covers the entire context, host KV is
 disabled; otherwise HIP rejects `window`.
 
 The engine and planner accept the same raw, case-sensitive grammar:

@@ -460,6 +460,10 @@ void EngineQwen4::kv_window_refill(int p0, int p1) {
     launch_q4_rotg4_window_reset(lw.rotg4, st_);
     launch_q4_rotg4_window_fill(lw.rotg4, p0, p1, st_);
   }
+  if (mtp_on_ && mtp_layer_.rotg4.enabled) {  // the MTP layer is not in layers_ and has its own window
+    launch_q4_rotg4_window_reset(mtp_layer_.rotg4, st_);
+    launch_q4_rotg4_window_fill(mtp_layer_.rotg4, p0, p1, st_);
+  }
   for (auto& pass_slots : loop_slots_) {
     for (auto& sl : pass_slots) {
       if (!sl.is_qsa || !sl.rotg4.enabled) continue;

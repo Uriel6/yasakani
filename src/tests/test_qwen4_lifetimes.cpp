@@ -1051,6 +1051,8 @@ bool Qwen4VisionEngine::encode_rgb_u8(const uint8_t*, int, int, int, uint16_t*, 
 
 namespace {
 // A trunk without layers and an MTP layer with NVFP4 experts: enough to follow which rows the MTP layer gets.
+void write_mtp_layer(const std::filesystem::path& dir);
+
 void write_mtp_fixture(const std::filesystem::path& dir) {
   std::filesystem::create_directories(dir);
   Q4Writer w;
@@ -1066,7 +1068,12 @@ void write_mtp_fixture(const std::filesystem::path& dir) {
   bf16(w, "final_hc.up", 4, 256);
   w.write((dir / "model.yq4").string());
   write_ple8((dir / "model.ple8").string());
+  write_mtp_layer(dir);
+}
 
+void write_mtp_layer(const std::filesystem::path& dir) {
+  auto bf16 = [](Q4Writer& f, const std::string& n, int r, int c) { f.add_tensor(n, yskn_q4::DT_BF16, {r, c}, size_t(r) * c * 2); };
+  auto f32 = [](Q4Writer& f, const std::string& n, int k) { f.add_tensor(n, yskn_q4::DT_F32, {k}, size_t(k) * 4); };
   Q4Writer m;
   m.meta = {{"arch", "test_mtp"}};
   for (const std::string hc : {"L40.attn_hc", "L40.mlp_hc"}) {
@@ -1221,6 +1228,49 @@ void test_mtp_rows(const std::filesystem::path& dir) {
   require(yskn_mock_cuda::total_live() == 0, "MTP engine leaked CUDA resources");
   std::puts("Qwen4 MTP: row bookkeeping passed");
 }
+
+bool pinned_host(const void* p) {
+  const auto it = yskn_mock_cuda::live.find(const_cast<void*>(p));
+  return it != yskn_mock_cuda::live.end() && it->second.kind == Kind::pinned;
+}
+
+// MTP with the KV codes in host RAM: the draft layer's VRAM window is emptied and refilled like the trunk's.
+void test_mtp_kv_host(const std::filesystem::path& dir) {
+  constexpr int kWin = 1024, kPrompt = 2000;
+  reset(0, true);
+  yskn_mock_cuda::on_read = choose_tokens;
+  yskn_mock_cuda::set_env("YSKN_Q4_MTP", (dir / "mtp.yskn").string().c_str());
+  yskn_mock_cuda::set_env("YSKN_Q4_KV_HOST", "window:1024");
+  {
+    yskn_q4::EngineQwen4 eng((dir / "model.yq4").string(), (dir / "model.ple8").string(), 4096, true, "", 1);
+    int32_t tok = eng.prefill(std::vector<int32_t>(kPrompt, 1));
+    std::vector<uint8_t> saved(eng.state_bytes());
+    eng.state_save(saved.data(), saved.size());
+
+    kv_window_resets = 0;
+    kv_window_fills.clear();
+    eng.reset();
+    require(kv_window_resets == 1 && kv_window_fills.size() == 1, "reset did not empty the MTP KV window");
+    require(kv_window_fills[0].p0 == 0 && kv_window_fills[0].p1 == 0, "reset copied positions into the MTP KV window");
+    require(pinned_host(kv_window_fills[0].layer.kp) && pinned_host(kv_window_fills[0].layer.vp), "MTP KV codes are not in host RAM");
+
+    eng.state_restore(saved.data(), saved.size());
+    require(kv_window_resets == 2 && kv_window_fills.size() == 2, "state_restore did not refill the MTP KV window");
+    require(kv_window_fills[1].p0 == kPrompt - kWin && kv_window_fills[1].p1 == kPrompt,
+            "state_restore refilled the wrong MTP positions");
+    require(eng.mtp_round(tok, 100, false).drafted, "MTP stopped drafting after a restored state with host KV");
+    require(eng.truncate(kPrompt - 3) && eng.position() == kPrompt - 3, "truncate failed with MTP and host KV");
+    require(eng.mtp_round(tok, 100, false).drafted, "MTP stopped drafting after a rewind with host KV");
+    watch_teardown();
+  }
+  yskn_mock_cuda::set_env("YSKN_Q4_KV_HOST", nullptr);
+  yskn_mock_cuda::set_env("YSKN_Q4_MTP", nullptr);
+  yskn_mock_cuda::on_read = nullptr;
+  require(yskn_mock_cuda::total_live() == 0, "MTP engine with host KV leaked CUDA resources");
+  reset();
+  std::puts("Qwen4 MTP + KV host: reset, state_restore and truncate passed");
+}
+
 }  // namespace
 
 int main() {
@@ -1250,6 +1300,7 @@ int main() {
   test_half_done_block(dir_host);
   test_mtp_rows(fixture_dir / "q4_mtp");
   test_kv_host_window(dir_qsa);
+  test_mtp_kv_host(fixture_dir / "q4_mtp");
   test_expert_cache_failures(dir_moe);
 
   std::filesystem::current_path(build_dir);
