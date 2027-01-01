@@ -1176,8 +1176,10 @@ def plan_qwen4(
             and _host_expert_ctx_cap is not None and _host_expert_ctx_cap > 0):
         chosen_ctx = min(chosen_ctx, _host_expert_ctx_cap)
     c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n, environ=environ)
-    _kvh_pinned = kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n, environ=environ)
-    if _kvh_pinned > 0 and kv_code in (KV_ROTG4, "rotg4"):
+    # Only the RotG4 KV codes can live in host RAM.
+    _kvh_pinned = (kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n, environ=environ)
+                   if kv_code in (KV_ROTG4, "rotg4") else 0.0)
+    if _kvh_pinned > 0:
         notes.append(f"KV host: RotG4 KV codes in pinned host RAM ({_kvh_pinned:.0f} MiB)"
                      + (f", last {_kvh_win} positions also in VRAM" if _kvh_mode == "window" else "")
                      + f", {kv_host_saved_vram_mib(chosen_ctx, loop_passes=loop_n, environ=environ):.0f} MiB of VRAM saved")
@@ -1257,15 +1259,14 @@ def plan_qwen4(
                              f"({cache_request} asked)")
             cache_mib = cache_slots * max(layer_bytes[40 - host_n:]) / 256 / MIB
         if host_n > 0:
-            pinned_mib = host_mib + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0) \
-                + kv_host_pinned_mib(chosen_ctx, loop_passes=loop_n, environ=environ)
+            pinned_mib = host_mib + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0) + _kvh_pinned
             if ram_avail_mib is None or pinned_mib + 2048 > ram_avail_mib:
                 available = f"{ram_avail_mib:.1f}" if ram_avail_mib is not None else "unknown"
                 raise Qwen4PlanError(
                     f"needs {pinned_mib:.1f} MiB of pinned host RAM, {available} available"
                 )
             notes = [note for note in notes if "trying anyway" not in note]
-    if (_kvh_pinned > 0 and kv_code in (KV_ROTG4, "rotg4") and ram_avail_mib is not None
+    if (_kvh_pinned > 0 and ram_avail_mib is not None
             and (host_env_value is not None or host_n == 0)):
         # The check above only runs when the planner itself puts expert layers in host RAM.
         pinned_mib = _kvh_pinned + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0)

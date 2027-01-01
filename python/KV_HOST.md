@@ -18,8 +18,10 @@ part is at most 2^30. Whitespace and signs are not accepted.
 
 With `YSKN_Q4_DYNAMIC_KV=1`, host KV codes bypass the VMM pages; the
 other dynamic KV allocations remain. The planner subtracts saved VRAM
-and counts pinned host RAM. It does not choose a larger context because
-of the saving: ask for one with `--max-ctx`. `--host-expert-layers auto` may re-spend the
+and counts pinned host RAM. It accepts a context that fits only because
+of the saving: one asked for with `--max-ctx`, or the minimum (8192) when
+not even that fits with the KV in VRAM. Otherwise the saving does not
+raise the context it chooses. `--host-expert-layers auto` may re-spend the
 freed VRAM on experts: pin the host expert layer count (for example,
 `--host-expert-layers 12`) if the goal is to keep that VRAM free.
 

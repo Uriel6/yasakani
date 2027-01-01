@@ -407,7 +407,7 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
         if (kh == 0 && d == 0) prefill.tags[slot] = pos + 1;
       }
       {
-        // A block longer than the window maps several rows to one slot: only the last one writes it.
+        // A block longer than the window maps several rows to one slot: only the last `win` rows write, one per slot.
         const bool in_win = rotg4.win && t + rotg4.win >= T;
         const size_t wi = in_win ? (size_t(kh) * rotg4.win + (pos & (rotg4.win - 1))) : 0;
         rotg4_encode_256(kr,

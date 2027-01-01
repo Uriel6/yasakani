@@ -90,6 +90,17 @@ class KvHostPlanEnvironTest(unittest.TestCase):
         with self.assertRaisesRegex(plan.Qwen4PlanError, "MiB of pinned host RAM, 3000.0 available"):
             plan.plan_qwen4(**low, environ={**env("all"), "YSKN_Q4_HOST_EXPERT_LAYERS": "4"})
 
+    def test_host_ram_counts_the_kv_only_with_rotg4_when_the_planner_places_experts(self):
+        from unittest.mock import patch
+        # 4 layers of 100 MiB fit in 3000 MiB of host RAM (plus the 2048 MiB reserve); 1020 MiB of KV on top do not.
+        args = dict(self.ARGS, ram_avail_mib=3000, ple_mode="mmap", os_name="posix", host_expert_layers=4,
+                    expert_cache="off", weights_path="unused.yq4", environ=env("all"))
+        with patch.object(plan, "_host_expert_layer_bytes", return_value=[100 * plan.MIB] * 40):
+            result = plan.plan_qwen4(**args, kv_mode="bf16")  # what the CLI passes for YSKN_Q4_KV_MODE=bf16
+            self.assertFalse(any(n.startswith("KV host") for n in result.notes), result.notes)
+            with self.assertRaisesRegex(plan.Qwen4PlanError, "needs 1420.0 MiB of pinned host RAM"):
+                plan.plan_qwen4(**args, kv_mode="rotg4")
+
     def test_window_covering_the_context_has_no_note(self):
         notes = self.plan_notes(env("off"), env("window:256K"))
         self.assertFalse(any(n.startswith("KV host") for n in notes), notes)
