@@ -502,6 +502,19 @@ struct CacheEngine {
     require(resize(kCacheLoaded).empty(), "a shrink that must work failed");
     unchanged();
   }
+  // Close while the sync of a teardown fails too: nothing a queued write may still use goes away.
+  void closes_unconfirmed() {
+    require(!cache.queued.empty(), "no write is queued");
+    const auto mapped = fake_vmm::resident;
+    cache.fail_syncs = 1;
+    eng.reset();
+    require(cache.fail_syncs == 0, "the teardown did not try to sync");
+    require(fake_vmm::resident == mapped, "close unmapped the cache with writes still queued");
+    for (const auto& w : cache.queued)
+      require(!w.src || std::memcmp(w.src, w.sent.data(), w.sent.size()) == 0, "close freed the source of a queued copy");
+    fake_vmm::resident.clear();  // the engine keeps them until the process ends
+    fake_vmm::reserved.clear();
+  }
   // No request is accepted any more (the current size, shrinks and growths), and nothing is written or moved.
   void refuses(int size) {
     require(slots() == size && backed(), "wrong size after the failure");
@@ -621,6 +634,14 @@ void test_cache_failed_map(const std::filesystem::path& dir) {
   require(fake_vmm::resident.erase(fake_vmm::stuck) == 1, "no mapping was left behind");
 }
 
+void test_cache_unconfirmed_close(const std::filesystem::path& dir) {
+  CacheEngine e(dir);
+  e.grows(200);
+  cache.fail_syncs = 1;
+  require(!e.resize(kCacheLoaded).empty(), "a failed shrink sync was not reported");
+  e.closes_unconfirmed();
+}
+
 void test_expert_cache_failures(const std::filesystem::path& dir) {
   using yskn_mock_cuda::set_env;
   set_env("YSKN_Q4_HOST_EXPERT_LAYERS", "1");
@@ -638,6 +659,7 @@ void test_expert_cache_failures(const std::filesystem::path& dir) {
   test_cache_unwritable_stamps(dir);
   test_cache_failed_shrink(dir);
   test_cache_failed_map(dir);
+  test_cache_unconfirmed_close(dir);
 
   yskn_mock_cuda::on_copy = nullptr;
   yskn_mock_cuda::on_memset = nullptr;

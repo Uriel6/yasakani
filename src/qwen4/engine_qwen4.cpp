@@ -1405,9 +1405,7 @@ EngineQwen4::~EngineQwen4() {
 void EngineQwen4::release_resources() noexcept {
   // Unconditionally drain in-flight kernels/DMAs on both CUDA and HIP BEFORE destroying graphs
   // or freeing any device/pinned buffers (prevents ~EngineQwen4() stream race!).
-  if (st_) {
-    (void)cudaStreamSynchronize(st_);
-  }
+  const bool drained = !st_ || cudaStreamSynchronize(st_) == cudaSuccess;
   if (st_ple_) {
     (void)cudaStreamSynchronize(st_ple_);
   }
@@ -1416,6 +1414,13 @@ void EngineQwen4::release_resources() noexcept {
   destroy_graph();
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
   kv_pages_.reset();
+  if (!drained && xc_pools_) {
+    // Kernels and table copies of a resize may still be queued: keep the slots and the copies' host side for good.
+    using Kept = std::pair<decltype(xc_pools_), decltype(xc_tables_)>;
+    static auto* const kept = new std::vector<Kept>;
+    kept->emplace_back(std::move(xc_pools_), std::move(xc_tables_));
+    std::fprintf(stderr, "[EngineQwen4] the GPU did not confirm its work at close; the expert cache stays allocated\n");
+  }
   xc_pools_.reset();
 #endif
   free_ckpt_slots();
