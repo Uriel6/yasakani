@@ -453,8 +453,9 @@ void EngineQwen4::alloc_kv_window(Q4RotG4Layer& r) {
   ck(cudaMemset(r.wtag, 0, size_t(kv_win_) * sizeof(int32_t)), "KV window tags");
 }
 
-void EngineQwen4::kv_window_refill(int p0, int p1) {
+void EngineQwen4::kv_window_refill(int end, int mtp_pending) {
   if (kv_host_mode_ != 2) return;
+  const int p0 = std::max(0, end - kv_win_), p1 = end;
   for (auto& lw : layers_) {
     if (!lw.is_qsa || !lw.rotg4.enabled) continue;
     launch_q4_rotg4_window_reset(lw.rotg4, st_);
@@ -462,7 +463,8 @@ void EngineQwen4::kv_window_refill(int p0, int p1) {
   }
   if (mtp_on_ && mtp_layer_.rotg4.enabled) {  // the MTP layer is not in layers_ and has its own window
     launch_q4_rotg4_window_reset(mtp_layer_.rotg4, st_);
-    launch_q4_rotg4_window_fill(mtp_layer_.rotg4, p0, p1, st_);
+    const int m1 = std::max(0, end - mtp_pending);
+    launch_q4_rotg4_window_fill(mtp_layer_.rotg4, std::max(0, m1 - kv_win_), m1, st_);
   }
   for (auto& pass_slots : loop_slots_) {
     for (auto& sl : pass_slots) {
@@ -2412,7 +2414,7 @@ void EngineQwen4::reset_state() {
       }
     }
   }
-  kv_window_refill(0, 0);  // KV host window: no position is valid after a reset
+  kv_window_refill(0);  // KV host window: no position is valid after a reset
   if (loop_.on) {
     q4_loop_reset_state(loop_, st_);
   }
@@ -7084,7 +7086,7 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
     throw std::runtime_error("state_restore: internal size mismatch (engine reset)");
   }
   // KV host window: the restored codes are in host RAM; bring the newest ones back into the window
-  kv_window_refill(std::max(0, int(pos_) - kv_win_), int(pos_));
+  kv_window_refill(int(pos_), int(hd.mtp_pending));
   rope_delta_ = 0;
   mtp_set_state(hd.mtp_pending, hd.mtp_first_next);
   ple_ctx2_h_[0] = hd.ple_ctx2_0;

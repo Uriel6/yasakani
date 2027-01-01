@@ -1786,7 +1786,9 @@ class EngineQwen4 {
   // YSKN_Q4_KV_HOST (off | all | window[:W]): where the RotG4 KV codes of every QSA layer and loop slot live.
   void* alloc_kv(size_t bytes);
   void alloc_kv_window(Q4RotG4Layer& r);
-  void kv_window_refill(int p0, int p1);  // invalidate every window, then copy [p0, p1) from host RAM
+  // Invalidate every window, then copy the newest rows below `end` from host RAM. The MTP layer has no row yet for the
+  // last `mtp_pending` positions, so its range ends before them.
+  void kv_window_refill(int end, int mtp_pending = 0);
   int kv_host_mode_ = 0;     // 0 off, 1 all, 2 window
   int kv_win_ = 0;           // window positions (power of two) when kv_host_mode_ == 2
   size_t kv_host_bytes_ = 0; // pinned host RAM taken by the KV codes

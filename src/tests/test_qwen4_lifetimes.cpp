@@ -1265,9 +1265,18 @@ void test_mtp_kv_host(const std::filesystem::path& dir) {
 
     eng.state_restore(saved.data(), saved.size());
     require(kv_window_resets == 2 && kv_window_fills.size() == 2, "state_restore did not refill the MTP KV window");
-    require(kv_window_fills[1].p0 == kPrompt - kWin && kv_window_fills[1].p1 == kPrompt,
+    // The prompt's last row is still pending: the MTP layer has no K/V for it, so it must not be marked valid.
+    require(kv_window_fills[1].p0 == kPrompt - 1 - kWin && kv_window_fills[1].p1 == kPrompt - 1,
             "state_restore refilled the wrong MTP positions");
     require(eng.mtp_round(tok, 100, false).drafted, "MTP stopped drafting after a restored state with host KV");
+    saved.resize(eng.state_bytes());  // after an accepted draft two rows are pending
+    eng.state_save(saved.data(), saved.size());
+    yskn_q4::Q4StateHeader hd{};
+    std::memcpy(&hd, saved.data(), sizeof hd);
+    require(hd.mtp_pending == 2, "the test needs two pending MTP rows");
+    eng.state_restore(saved.data(), saved.size());
+    require(kv_window_fills.back().p0 == hd.pos - 2 - kWin && kv_window_fills.back().p1 == hd.pos - 2,
+            "state_restore refilled a pending MTP position");
     require(eng.truncate(kPrompt - 3) && eng.position() == kPrompt - 3, "truncate failed with MTP and host KV");
     require(eng.mtp_round(tok, 100, false).drafted, "MTP stopped drafting after a rewind with host KV");
     watch_teardown();
