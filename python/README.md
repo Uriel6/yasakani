@@ -440,7 +440,7 @@ model verifies in a two-row step. The file is made with [`tools/convert/qwen4_mt
 - The layer takes 472 MiB of VRAM, or 184 MiB with `YSKN_Q4_MTP_EXPERTS=host`
   (its experts in pinned RAM), which was as fast in our runs. `--host-expert-layers auto` counts it.
 - Greedy text can differ from plain decode: a two-row step rounds differently from a one-row step, as with DFlash2. Sampling works, with fewer accepted drafts.
-- Conversations saved by earlier versions are not read: the state blob is now version 4. A request with images is refused while the drafter is loaded.
+- Conversations saved by earlier versions are not read: the state blob is now version 4. Conversations with images draft too.
 - Not available with `--loop`, with DFlash2 or on HIP; the engine refuses these combinations. Not tested: Windows, other cards than an RTX 3080 Ti.
 
 #### Experimental: fewer expert-weight reads during prefill (`YSKN_Q4_PF_TILE64`)

@@ -1593,6 +1593,14 @@ struct SpecRoundResult {
   bool stopped = false;
 };
 
+// What the rows of a prompt with images need besides their next token. All pointers are device memory.
+struct Q4MtpImageRows {
+  const int32_t* d_pos3 = nullptr;  // [3, T] M-RoPE position of each row's own token; null = row position + rope_delta_
+  const uint16_t* d_vis = nullptr;  // [n_vis, 2048] vision embeddings that replace the embedding of the next token
+  const int32_t* d_rows = nullptr;  // [n_vis] the row that each of them belongs to
+  int n_vis = 0;
+};
+
 // Benchmark only: one round of the MTP drafter, or one plain step when no draft was possible.
 struct Q4MtpRound {
   int n_tokens = 0;
@@ -1664,7 +1672,7 @@ class EngineQwen4 {
   // One greedy round with the MTP drafter: tok is the token at pos_, not yet processed. Emits the trunk's own argmax.
   // Follows the sampling settings and the suppressed tokens; a stop token ends the round.
   Q4MtpRound mtp_round(int32_t tok, int max_tokens, bool use_graph = true, const int32_t* stop_ids = nullptr, int n_stop_ids = 0);
-  bool mtp_ready() const { return mtp_ok_ && mtp_end_ == pos_ && mtp_pending_ > 0 && rope_delta_ == 0; }
+  bool mtp_ready() const { return mtp_ok_ && mtp_end_ == pos_ && mtp_pending_ > 0; }
   void set_mtp_dump(Q4MtpDump* dump) { mtp_dump_ = dump; }
   std::pair<unsigned long long, unsigned long long> expert_cache_stats();  // hits, misses; throws on a failed invariant check
   bool get_logits(std::vector<float>& out);
@@ -1929,9 +1937,13 @@ class EngineQwen4 {
   cudaGraphExec_t mtp_kv_graph_ = nullptr, mtp_full_graph_ = nullptr, mtp_verify_graph_ = nullptr;
   bool mtp_full_sparse_ = false, mtp_verify_sparse_ = false;
   int mtp_full_gcap_ = 0, mtp_verify_gcap_ = 0;
+  int mtp_graph_rope_delta_ = 0;  // the three graphs hold this rope_delta_ as a constant
   Q4MtpDump* mtp_dump_ = nullptr;
-  void mtp_forward(float* d_H, const int32_t* d_next, int32_t* d_pos, int row_pos, int T, bool full, int gcap, bool prompt);
-  void mtp_prompt_rows(const int32_t* ids, int T);
+  void mtp_forward(float* d_H, const int32_t* d_next, int32_t* d_pos, int row_pos, int T, bool full, int gcap, bool prompt,
+                   const Q4MtpImageRows& image = {});
+  // `newest` is for the newest pending row (its next token is ids[0]), `rows` for the T - 1 rows after it.
+  void mtp_prompt_rows(const int32_t* ids, int T, const Q4MtpImageRows& newest, const Q4MtpImageRows& rows);
+  void mtp_prompt_rows(const int32_t* ids, int T) { mtp_prompt_rows(ids, T, Q4MtpImageRows{}, Q4MtpImageRows{}); }
   void mtp_save_rows(int n, int32_t second_token, int end);
   void mtp_flush_older_row(bool use_graph);
   void mtp_plain_row(int32_t tok);
