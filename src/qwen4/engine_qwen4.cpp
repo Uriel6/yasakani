@@ -1421,7 +1421,7 @@ void EngineQwen4::release_resources() noexcept {
   destroy_graph();
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
   kv_pages_.reset();
-  if (!drained && xc_pools_) {
+  if (!drained && xc_pools_ && xc_tables_->dst[0]) {  // without tables the load failed: nothing uses the slots yet
     // Table writes of a resize may still be queued: keep the slots and both sides of those writes for good.
     static std::atomic<XcTables*> kept{nullptr};
     XcTables* t = xc_tables_.release();

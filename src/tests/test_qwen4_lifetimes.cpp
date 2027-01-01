@@ -646,6 +646,27 @@ void test_cache_unconfirmed_close(const std::filesystem::path& dir) {
   e.closes_unconfirmed();
 }
 
+// An open that runs out of memory half-way has no cache to keep, also when its teardown cannot sync.
+void test_cache_failed_open(const std::filesystem::path& dir) {
+  cache = CacheModel{};
+  reset();
+  fake_vmm::fail_create_after = 1;
+  yskn_mock_cuda::on_sync = [](cudaStream_t stream) {
+    if (!stream || fake_vmm::fail_create_after != 0) return cudaSuccess;
+    std::lock_guard<std::mutex> lock(yskn_mock_cuda::mu);
+    yskn_mock_cuda::resource_locked(stream, Kind::stream).drained = true;  // the mock's own check is not under test
+    return cudaErrorUnknown;
+  };
+  const std::string error = error_of([&] {
+    yskn_q4::EngineQwen4((dir / "model.yq4").string(), (dir / "model.ple8").string(), 64, true, "", 3);
+  });
+  fake_vmm::fail_create_after = -1;
+  yskn_mock_cuda::on_sync = cache_sync;
+  require(error.find("CUDA KV create out of memory") != std::string::npos, "the open lost its error");
+  require(yskn_mock_cuda::total_live() == 0 && fake_vmm::resident.empty() && fake_vmm::reserved.empty(),
+          "a failed open kept cache resources");
+}
+
 void test_expert_cache_failures(const std::filesystem::path& dir) {
   using yskn_mock_cuda::set_env;
   set_env("YSKN_Q4_HOST_EXPERT_LAYERS", "1");
@@ -664,6 +685,7 @@ void test_expert_cache_failures(const std::filesystem::path& dir) {
   test_cache_failed_shrink(dir);
   test_cache_failed_map(dir);
   test_cache_unconfirmed_close(dir);
+  test_cache_failed_open(dir);
 
   yskn_mock_cuda::on_copy = nullptr;
   yskn_mock_cuda::on_memset = nullptr;
