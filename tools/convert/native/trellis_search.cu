@@ -203,4 +203,23 @@ YSKN_TRELLIS_API size_t yskn_trellis_scratch_bytes(int K, int count) {     // th
   return (size_t)count * (size_t)STEPS * (size_t)(1u << (L - K)) * (size_t)(K > 8 ? 2 : 1);
 }
 
+// The same search with host pointers, for a caller without a CUDA tensor library.  Buffers live on the device only during the call.
+YSKN_TRELLIS_API int yskn_trellis_search_host(int K, int taps, const float* z, const float* feedback, const float* table,
+                                              uint16_t* symbols, int count) {
+  const size_t nz = (size_t)count * 2 * STEPS * 4, nt = (size_t)(1u << L) * 8, ns = (size_t)count * STEPS * 2;
+  const size_t nf = (taps > 0 && feedback) ? (size_t)STEPS * taps * 16 : 0;
+  uint8_t* d = nullptr;
+  cudaError_t e = cudaMalloc((void**)&d, nz + nt + nf + ns + yskn_trellis_scratch_bytes(K, count));
+  if (e != cudaSuccess) return (int)e;
+  int rc = (int)cudaMemcpy(d, z, nz, cudaMemcpyHostToDevice);
+  if (!rc) rc = (int)cudaMemcpy(d + nz, table, nt, cudaMemcpyHostToDevice);
+  if (!rc && nf) rc = (int)cudaMemcpy(d + nz + nt, feedback, nf, cudaMemcpyHostToDevice);
+  if (!rc) rc = yskn_trellis_search(K, taps, (const float*)d, nf ? (const float*)(d + nz + nt) : nullptr, (const float*)(d + nz),
+                                    (uint16_t*)(d + nz + nt + nf), d + nz + nt + nf + ns, count, nullptr);
+  if (!rc) rc = (int)cudaDeviceSynchronize();
+  if (!rc) rc = (int)cudaMemcpy(symbols, d + nz + nt + nf, ns, cudaMemcpyDeviceToHost);
+  cudaFree(d);
+  return rc;
+}
+
 } // extern "C"

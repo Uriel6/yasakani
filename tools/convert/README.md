@@ -114,6 +114,16 @@ python tools/convert/gemma4_convert.py assemble --root <gemma4_folder> --work <w
 python tools/convert/gemma4_convert.py bdraft2  --root <gemma4_folder> --drafter-dir <RedHatAI_dflash2_folder> --native tools/convert/native/build/bin/yskn_trellis.dll
 ```
 
+<a name="qwen4-mtp"></a>
+## The MTP layer of Qwen4-35B-A3B (`qwen4_mtp_convert.py`, experimental)
+
+Writes the multi-token-prediction layer of the official checkpoint as a small `.yskn` file for `YSKN_Q4_MTP`. Build the search kernel of step 1, then:
+
+    python tools/convert/qwen4_mtp_convert.py --source mtp.safetensors --out qwen4-mtp-k6.yskn --bits 6 --native <built search library>
+
+`mtp.safetensors` holds the `mtp` tensors of the checkpoint. The routed experts are searched without calibration data. `qwen4_mtp_reference.py` is a plain PyTorch version of the
+layer; `qwen4_mtp_compare.py` compares the engine's drafts (`qwen4_cli --bench-mtp` with `dump_dir`) with it.
+
 ## What we got
 
 On November 14, 2026 we ran the steps above on the PC that made the released files (the software is listed under "Limits"),
