@@ -347,6 +347,7 @@ struct QueuedWrite {
   cudaStream_t stream;
   const void* src;            // null for a memset
   std::vector<uint8_t> sent;  // what the source held when the copy was issued
+  void* dst;
 };
 struct CacheModel {
   uintptr_t base = 0;
@@ -378,7 +379,7 @@ cudaError_t cache_write(void* dst, const void* src, int value, size_t bytes, cud
     else std::memset(at, value, delivered);
   }
   const auto* from = static_cast<const uint8_t*>(src);
-  cache.queued.push_back({stream, src, from ? std::vector<uint8_t>(from, from + bytes) : std::vector<uint8_t>()});
+  cache.queued.push_back({stream, src, from ? std::vector<uint8_t>(from, from + bytes) : std::vector<uint8_t>(), dst});
   return fail ? cudaErrorUnknown : cudaSuccess;
 }
 
@@ -512,6 +513,9 @@ struct CacheEngine {
     require(fake_vmm::resident == mapped, "close unmapped the cache with writes still queued");
     for (const auto& w : cache.queued)
       require(!w.src || std::memcmp(w.src, w.sent.data(), w.sent.size()) == 0, "close freed the source of a queued copy");
+    require(cache.queued.size() == 5 && yskn_mock_cuda::total_live() == 5, "close must keep the five tables and nothing else");
+    for (const auto& w : cache.queued)  // aborts if the handle is not live
+      require(cudaFree(w.dst) == cudaSuccess, "close freed the destination of a queued copy");
     fake_vmm::resident.clear();  // the engine keeps them until the process ends
     fake_vmm::reserved.clear();
   }

@@ -1845,12 +1845,17 @@ class EngineQwen4 {
   std::unique_ptr<Q4CudaKv> kv_pages_;
   std::unique_ptr<Q4ElasticPools<Q4KvDevice>> xc_pools_;  // backing of xcache_.pool13/pool2 when resizable
   std::vector<const uint4*> xc_host13_, xc_host2_;        // [M*256] host address of every cached expert
-  // Host side of a shrink's table copies; members because a copy still queued after a failed call reads them.
-  struct {
+  // What the table writes of a resize use: a write still queued after a failed call reads `map`..`e2`, and writes `dst`.
+  // Allocated with the pools, so that a close that cannot drain the GPU only has to link it into a list (`next`).
+  struct XcTables {
     std::vector<int32_t> map, owner;
     std::vector<unsigned long long> stamp;
     std::vector<const uint4*> e13, e2;
-  } xc_tables_;
+    void* dst[5] = {};  // device tables, owned by gpu_allocs_
+    std::unique_ptr<Q4ElasticPools<Q4KvDevice>> pools;  // only once kept
+    XcTables* next = nullptr;
+  };
+  std::unique_ptr<XcTables> xc_tables_;
 #endif
   int num_sms_ = 128;
   int sm_major_ = 0, sm_minor_ = 0, warp_size_ = 32;

@@ -1133,6 +1133,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       if (xc_elastic) {
         int dev = 0;
         ck(cudaGetDevice(&dev), "cudaGetDevice");
+        xc_tables_ = std::make_unique<XcTables>();
         xc_pools_ = std::make_unique<Q4ElasticPools<Q4KvDevice>>(
             c.S, std::vector<size_t>{size_t(c.slot13) * 16, size_t(c.slot2) * 16}, Q4KvDevice(dev));
         xc_pools_->resize(xc_active);
@@ -1193,6 +1194,12 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     c.base2 = b2;
     c.n13 = n13;
     c.n2 = n2;
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    if (xc_elastic) {
+      void* const written[] = {c.map, c.owner, c.stamp, e13, e2};
+      std::copy(std::begin(written), std::end(written), xc_tables_->dst);
+    }
+#endif
     // Experimental: YSKN_Q4_EXPERT_CACHE_PREFILL=1 also lets the T > 1 kernels read the experts that are in a slot (read only).
     bool xc_prefill = false;
     if (const char* xp = std::getenv("YSKN_Q4_EXPERT_CACHE_PREFILL"); xp && std::atoi(xp) > 0) xc_prefill = true;
@@ -1415,10 +1422,15 @@ void EngineQwen4::release_resources() noexcept {
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
   kv_pages_.reset();
   if (!drained && xc_pools_) {
-    // Kernels and table copies of a resize may still be queued: keep the slots and the copies' host side for good.
-    using Kept = std::pair<decltype(xc_pools_), decltype(xc_tables_)>;
-    static auto* const kept = new std::vector<Kept>;
-    kept->emplace_back(std::move(xc_pools_), std::move(xc_tables_));
+    // Table writes of a resize may still be queued: keep the slots and both sides of those writes for good.
+    static std::atomic<XcTables*> kept{nullptr};
+    XcTables* t = xc_tables_.release();
+    for (void*& p : gpu_allocs_)
+      if (std::find(std::begin(t->dst), std::end(t->dst), p) != std::end(t->dst)) p = nullptr;
+    t->pools = std::move(xc_pools_);
+    t->next = kept.load();
+    while (!kept.compare_exchange_weak(t->next, t)) {
+    }
     std::fprintf(stderr, "[EngineQwen4] the GPU did not confirm its work at close; the expert cache stays allocated\n");
   }
   xc_pools_.reset();
@@ -1640,9 +1652,9 @@ void EngineQwen4::resize_expert_cache(int slots) {
     }
     return;
   }
-  std::vector<int32_t>&map = xc_tables_.map, &owner = xc_tables_.owner;
-  std::vector<unsigned long long>& stamp = xc_tables_.stamp;
-  std::vector<const uint4*>&e13 = xc_tables_.e13, &e2 = xc_tables_.e2;
+  std::vector<int32_t>&map = xc_tables_->map, &owner = xc_tables_->owner;
+  std::vector<unsigned long long>& stamp = xc_tables_->stamp;
+  std::vector<const uint4*>&e13 = xc_tables_->e13, &e2 = xc_tables_->e2;
   map.resize(nkeys);
   owner.resize(size_t(c.S));
   stamp.resize(size_t(c.S));
