@@ -1925,7 +1925,6 @@ void EngineQwen4::load_dflash2(const std::string& yskn_path) {
 }
 
 void EngineQwen4::load_vision(const std::string& yskn_path) {
-  if (mtp_on_) throw std::runtime_error("YSKN_Q4_MTP cannot be used with vision input");
   validate_dynamic_smem(kQ4VisionAttnSmem, "EngineQwen4::load_vision(k_attn_hd72)");
   auto vis = std::make_unique<Qwen4VisionEngine>();
   std::string err;
@@ -4267,13 +4266,15 @@ int32_t EngineQwen4::prefill_multimodal(
     int32_t* d_mrope = nullptr;
     uint16_t* d_vis = nullptr;
     int32_t* d_vpos = nullptr;
+    int32_t* d_mtp = nullptr;  // [3] newest pending row, [1] zero, [3 * chunk] rows, [chunk] rows with an image token next
     ~TempMmBufs() {
       if (st) cudaStreamSynchronize(st);
+      if (d_mtp) cudaFree(d_mtp);
       if (d_vpos) cudaFree(d_vpos);
       if (d_vis) cudaFree(d_vis);
       if (d_mrope) cudaFree(d_mrope);
     }
-  } tmp{st_, nullptr, nullptr, nullptr};
+  } tmp{st_, nullptr, nullptr, nullptr, nullptr};
 
   const int loop_chunk_cap = loop_.on ? loop_.max_tokens : kTmax;
   const bool align_tail = yskn_q4::align_prefill_tail();
@@ -4284,6 +4285,10 @@ int32_t EngineQwen4::prefill_multimodal(
     ck(cudaMalloc(&tmp.d_vis, size_t(vis_cap) * H_ * sizeof(uint16_t)), "mm d_vis");
     ck(cudaMalloc(&tmp.d_vpos, size_t(vis_cap) * sizeof(int32_t)), "mm d_vpos");
   }
+
+  std::vector<int32_t> h_mtp, h_mtp_vrows;
+  int32_t mtp_newest[4] = {0, 0, 0, 0};  // M-RoPE position of the last row of the chunk before, then the row index 0
+  if (mtp_on_) ck(cudaMalloc(&tmp.d_mtp, (size_t(4) + size_t(4) * chunk_max) * sizeof(int32_t)), "mm d_mtp");
 
   std::vector<int32_t> h_mrope3(size_t(3) * chunk_max);
   std::vector<int32_t> h_vpos;
@@ -4341,6 +4346,36 @@ int32_t EngineQwen4::prefill_multimodal(
                    n_vis_chunk > 0 ? tmp.d_vpos : nullptr, n_vis_chunk, false, true, /*prefill_qsa=*/true);
     if (dflash_) {
       dflash_->commit_kv(T, pos_, /*use_graph=*/false);
+    }
+    if (mtp_on_) {
+      // Row t takes the embedding of token t + 1, so a vision embedding goes one row up; the one of the chunk's first
+      // token belongs to the pending row. Positions are those of the row's own token, as in the trunk.
+      const int first_vis = n_vis_chunk > 0 && h_vpos[0] == 0 ? 1 : 0;
+      Q4MtpImageRows newest, rows;
+      ck(cudaMemcpyAsync(tmp.d_mtp, mtp_newest, sizeof(mtp_newest), cudaMemcpyHostToDevice, st_), "mm mtp newest");
+      if (off > 0) newest.d_pos3 = tmp.d_mtp;  // before the first chunk it is a text row: rope_delta_ is right
+      if (first_vis) {
+        newest.d_vis = tmp.d_vis;
+        newest.d_rows = tmp.d_mtp + 3;
+        newest.n_vis = 1;
+      }
+      if (T > 1) {
+        h_mtp.resize(size_t(3) * (T - 1));
+        for (int a = 0; a < 3; ++a) std::copy_n(h_mrope3.data() + size_t(a) * T, T - 1, h_mtp.data() + size_t(a) * (T - 1));
+        ck(cudaMemcpyAsync(tmp.d_mtp + 4, h_mtp.data(), h_mtp.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "mm mtp pos3");
+        rows.d_pos3 = tmp.d_mtp + 4;
+        rows.n_vis = n_vis_chunk - first_vis;
+      }
+      if (rows.n_vis > 0) {
+        h_mtp_vrows.clear();
+        for (int i = first_vis; i < n_vis_chunk; ++i) h_mtp_vrows.push_back(h_vpos[i] - 1);
+        int32_t* d_rows = tmp.d_mtp + 4 + size_t(3) * chunk_max;
+        ck(cudaMemcpyAsync(d_rows, h_mtp_vrows.data(), h_mtp_vrows.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "mm mtp rows");
+        rows.d_vis = tmp.d_vis + size_t(first_vis) * H_;
+        rows.d_rows = d_rows;
+      }
+      mtp_prompt_rows(ids.data() + off, T, newest, rows);
+      for (int a = 0; a < 3; ++a) mtp_newest[a] = h_mrope3[size_t(a) * T + T - 1];
     }
     if (T >= 2) {
       ple_ctx2_h_[0] = ids[off + T - 2];
@@ -5941,7 +5976,7 @@ int mtp_group_cap(int max_ctx, int end) {
 // T rows of the MTP layer from position row_pos. d_H holds the trunk states and is overwritten. Without `full` only the
 // KV and the indexer key are written; with it (T == 1) the draft goes to d_mtp_tok_ and the LM head input stays in d_x_.
 void EngineQwen4::mtp_forward(float* d_H, const int32_t* d_next, int32_t* d_pos, int row_pos, int T, bool full, int gcap,
-                              bool prompt) {
+                              bool prompt, const Q4MtpImageRows& image) {
   const int pmask = q4_get_pdl_mask();
   const bool pdl_hc = T <= 8 && (pmask & 1), pdl_lin = T == 1 && (pmask & 8), pdl_arg = pmask & 32;
   // Input: rms over all 8192 values of H, rms of the raw embedding, one projection each, then their sum per stream.
@@ -5949,6 +5984,7 @@ void EngineQwen4::mtp_forward(float* d_H, const int32_t* d_next, int32_t* d_pos,
   for (int r = 0; r < 4 * T; r += kTmax)
     run_linear(mtp_fc_hidden_, d_qkvz_ + size_t(r) * 2048, nullptr, d_Hn_ + size_t(r) * 2048, std::min(kTmax, 4 * T - r), false);
   launch_q4_embed_broadcast(embed_, d_next, d_qsa_in_, T, st_);
+  if (image.n_vis > 0) launch_q4_embed_inject_vision(d_qsa_in_, image.d_vis, image.d_rows, image.n_vis, H_, st_);
   launch_q4_mtp_rms(d_qsa_in_, 8192, mtp_norm_embedding_, 2048, eps_, d_y_, T, st_);
   run_linear(mtp_fc_embedding_, d_y_, nullptr, d_x_, T, false);
   launch_q4_mtp_add(d_Hn_, d_x_, d_H, T, st_);
@@ -5963,7 +5999,7 @@ void EngineQwen4::mtp_forward(float* d_H, const int32_t* d_next, int32_t* d_pos,
   launch_q4_hc_norm(d_H_, mtp_layer_.attn_hc_norm, d_Hn_, hn_h, hn_qx, hn_xsc, T, H_, hc_, eps_, st_);
   run_decoder_layer(L_, nullptr, T, /*verify_m8=*/false, /*prefill_qsa=*/prompt, q4_qsa_is_sparse(row_pos + T - 1), gcap,
                     pdl_hc, pdl_lin, /*pf_prof=*/false, /*capture_dflash_tap=*/false,
-                    full ? mtp_final_norm_ : nullptr, full ? d_Hn_ : nullptr, nullptr, nullptr, nullptr, false,
+                    full ? mtp_final_norm_ : nullptr, full ? d_Hn_ : nullptr, image.d_pos3, nullptr, nullptr, false,
                     /*allow_sh_overlap=*/true);
   if (!full) return;
   run_hc_pre(mtp_final_down_, nullptr, mtp_final_up_, d_Hn_, d_Hn_h_, d_Hn_qx_, d_Hn_xsc_, d_x_, d_x_h_, nullptr, 1, pdl_hc);
@@ -5983,7 +6019,7 @@ void EngineQwen4::mtp_save_rows(int n, int32_t second_token, int end) {
 }
 
 // After the trunk ran the T prompt rows ids[0..T) at pos_ and left their states in d_H_ (overwritten here).
-void EngineQwen4::mtp_prompt_rows(const int32_t* ids, int T) {
+void EngineQwen4::mtp_prompt_rows(const int32_t* ids, int T, const Q4MtpImageRows& newest, const Q4MtpImageRows& rows) {
   if (!mtp_ok_ || mtp_end_ != pos_ || pointer_capture_) {
     mtp_ok_ = false;
     return;
@@ -5997,13 +6033,14 @@ void EngineQwen4::mtp_prompt_rows(const int32_t* ids, int T) {
   }
   for (int slot = 2 - mtp_pending_; slot < 2; ++slot) {
     Q4DFlash2::set_two_ints_async(d_mtp_ids_ + slot, slot == 0 ? mtp_first_next_ : ids[0], d_mtp_pos0_ + slot, pos_ - 2 + slot, st_);
-    mtp_forward(d_mtp_H_ + size_t(slot) * 8192, d_mtp_ids_ + slot, d_mtp_pos0_ + slot, pos_ - 2 + slot, 1, false, 0, true);
+    mtp_forward(d_mtp_H_ + size_t(slot) * 8192, d_mtp_ids_ + slot, d_mtp_pos0_ + slot, pos_ - 2 + slot, 1, false, 0, true,
+                slot == 1 ? newest : Q4MtpImageRows{});
   }
   ck(cudaMemcpyAsync(d_mtp_H_ + 8192, d_H_ + size_t(T - 1) * 8192, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, st_), "mtp save last");
   if (T > 1) {
     ck(cudaMemcpyAsync(d_mtp_ids_ + 2, ids + 1, size_t(T - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "mtp prompt ids");
     Q4DFlash2::set_int_async(d_mtp_pos0_ + 2, pos_, st_);
-    mtp_forward(d_H_, d_mtp_ids_ + 2, d_mtp_pos0_ + 2, pos_, T - 1, false, 0, true);
+    mtp_forward(d_H_, d_mtp_ids_ + 2, d_mtp_pos0_ + 2, pos_, T - 1, false, 0, true, rows);
   }
   ck(cudaGetLastError(), "mtp prompt rows");
   mtp_pending_ = 1;
@@ -6017,6 +6054,12 @@ void EngineQwen4::mtp_run(cudaGraphExec_t& graph, bool& g_sparse, int& g_cap, bo
     body();
     ck(cudaGetLastError(), "mtp kernels");
     return;
+  }
+  if (mtp_graph_rope_delta_ != rope_delta_) {  // an image moved the text positions, or a reset moved them back
+    for (cudaGraphExec_t* g : {&mtp_kv_graph_, &mtp_full_graph_, &mtp_verify_graph_}) {
+      if (*g) { cudaGraphExecDestroy(*g); *g = nullptr; }
+    }
+    mtp_graph_rope_delta_ = rope_delta_;
   }
   if (!graph || g_sparse != sparse || gcap > g_cap) {
     if (graph) { cudaGraphExecDestroy(graph); graph = nullptr; }

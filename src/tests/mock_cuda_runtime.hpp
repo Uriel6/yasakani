@@ -39,6 +39,7 @@ inline std::mutex mu;
 inline std::map<void*, Resource> live;
 // Optional: lets a test choose what a device-to-host copy returns (copies do nothing otherwise).
 inline void (*on_read)(void* dst, size_t bytes) = nullptr;
+inline void (*on_write)(const void* dst, const void* src, size_t bytes) = nullptr;  // host to device copies
 inline int device = 0;
 inline int device_count = 2;
 inline int acquisition = 0;
@@ -320,7 +321,8 @@ cudaError_t cudaFreeHost(void* ptr) {
 cudaError_t cudaMemset(void*, int, size_t) { return cudaSuccess; }
 cudaError_t cudaMemsetAsync(void*, int, size_t, cudaStream_t) { return cudaSuccess; }
 cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind) { return cudaSuccess; }
-cudaError_t cudaMemcpyAsync(void* dst, const void*, size_t bytes, cudaMemcpyKind kind, cudaStream_t) {
+cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t) {
+  if (yskn_mock_cuda::on_write && kind == cudaMemcpyHostToDevice) yskn_mock_cuda::on_write(dst, src, bytes);
   if (yskn_mock_cuda::on_read && kind == cudaMemcpyDeviceToHost) yskn_mock_cuda::on_read(dst, bytes);
   return cudaSuccess;
 }

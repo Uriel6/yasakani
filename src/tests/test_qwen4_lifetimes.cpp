@@ -44,7 +44,24 @@ using nlohmann::json;
 
 // Rows the MTP layer processed (position, next token), taken from what the engine passes to the kernels.
 std::map<const int32_t*, int32_t> device_ints;
-struct MtpCall { int pos, rows; int32_t next; };  // next: token of the first row, -1 when it came by a copy
+struct MtpCall {
+  int pos, rows;
+  int32_t next;  // token of the first row, -1 when it came by a copy
+  int rope_delta = 0;
+  std::vector<int32_t> pos3 = {};  // [3, rows] M-RoPE positions, empty when the kernel got none
+  std::vector<std::pair<int, int>> vis = {};  // row -> ordinal of the vision embedding it got in this prompt
+};
+// Host to device copies of ints, and the trunk's newest vision injection: an MTP one must read the same embeddings.
+std::map<const void*, std::vector<int32_t>> device_writes;
+std::vector<int32_t> written(const int32_t* p, int n) {  // p may point into the middle of a copy
+  auto it = std::prev(device_writes.upper_bound(p));
+  const auto at = it->second.begin() + (p - static_cast<const int32_t*>(it->first));
+  return std::vector<int32_t>(at, at + n);
+}
+float* trunk_vis_H = nullptr;
+const uint16_t* trunk_vis = nullptr;
+int trunk_vis_n = 0, trunk_vis_before = 0;
+std::vector<std::pair<int, int>> mtp_vis;
 std::vector<MtpCall> mtp_calls;
 int32_t last_embedded = -1;
 bool verify_accepts = true;
@@ -375,7 +392,17 @@ void launch_q4_embed_broadcast(const Q4Weight&, const int32_t* ids, float*, int 
 }
 void launch_q4_mtp_rms(const float*, int, const float*, int, float, float*, int, cudaStream_t) {}
 void launch_q4_mtp_add(const float*, const float*, float*, int, cudaStream_t) {}
-void launch_q4_embed_inject_vision(float*, const uint16_t*, const int32_t*, int, int, cudaStream_t) {}
+void launch_q4_embed_inject_vision(float* H, const uint16_t* vis, const int32_t* rows, int n, int dim, cudaStream_t) {
+  if (!trunk_vis_H) trunk_vis_H = H;  // the trunk reads a chunk before the MTP layer does
+  if (H == trunk_vis_H) {
+    trunk_vis_before += trunk_vis_n;
+    trunk_vis_n = n;
+    trunk_vis = vis;
+    return;
+  }
+  const auto r = written(rows, n);
+  for (int i = 0; i < n; ++i) mtp_vis.push_back({r.at(size_t(i)), trunk_vis_before + int((vis - trunk_vis) / dim) + i});
+}
 void launch_q4_hc_norm(float const*, float const*, float*, __half*, int*, float*, int, int, int, float, cudaStream_t, uint16_t const*, float*, bool, float*) {}
 void launch_q4_hc_up_mix_mean(yskn_q4::Q4Weight const&, float const*, float const*, __half const*, float*, __half*, int, cudaStream_t, int*, float*) {}
 void launch_q4_hc_up_mix_mean_mxfp8(uint8_t const*, uint8_t const*, float const*, float const*, float*, __half*, int, cudaStream_t) {}
@@ -401,8 +428,11 @@ void launch_q4_gdn_norm_gate_q8(float const*, float const*, float const*, int*, 
 void launch_q4_gdn_prefill_chunk64(float const*, float const*, float const*, float*, float const*, float const*, float*, float*, float*, float*, float*, float*, float*, float*, int, yskn_q4::Q4GdnChunkHandle const&) {}
 void launch_q4_gdn_commit_all(const float*, const float*, const float*, const float*, const float*, float*, const int32_t*, int, cudaStream_t, int) {}
 void launch_q4_gdn_conv_commit_all(const float*, float*, const int32_t*, int, cudaStream_t) {}
-void launch_q4_qsa_prep(float const*, float const*, float const*, float const*, float const*, int const* d_pos0, int T, int, float, float, float*, float*, float*, uint16_t*, uint16_t*, yskn_q4::Q4RotG4Layer, uint8_t*, float*, float*, int*, int*, cudaStream_t, float*, int*, int const*, int, float const*, yskn_q4::Q4QsaPrefillView) {
-  mtp_calls.push_back({device_ints.at(d_pos0), T, last_embedded});  // the fixture's trunk has no attention layer
+void launch_q4_qsa_prep(float const*, float const*, float const*, float const*, float const*, int const* d_pos0, int T, int, float, float, float*, float*, float*, uint16_t*, uint16_t*, yskn_q4::Q4RotG4Layer, uint8_t*, float*, float*, int*, int*, cudaStream_t, float*, int*, int const* d_mrope, int rope_delta, float const*, yskn_q4::Q4QsaPrefillView) {
+  MtpCall call{device_ints.at(d_pos0), T, last_embedded, rope_delta};
+  if (d_mrope) call.pos3 = written(d_mrope, 3 * T);
+  call.vis.swap(mtp_vis);
+  mtp_calls.push_back(call);  // the fixture's trunk has no attention layer
 }
 void launch_q4_qsa_concat_qkv_idx(float const*, float const*, float*, int, cudaStream_t) {}
 void launch_q4_qsa_index_select(float const*, uint8_t const*, float const*, int const*, int, int, int*, float*, cudaStream_t, int) {}
@@ -568,6 +598,101 @@ void choose_tokens(void* dst, size_t bytes) {
   if (bytes == 8) { t[0] = verify_accepts ? 7 : 5; t[1] = 9; }
 }
 
+void keep_ints(const void* dst, const void* src, size_t bytes) {
+  const int32_t* p = static_cast<const int32_t*>(src);
+  if (bytes % 4 == 0) device_writes[dst].assign(p, p + bytes / 4);
+}
+
+// Prompts with images: each row gets the M-RoPE position of its own token and the vision embedding of the next one.
+void test_mtp_image_rows(const std::filesystem::path& dir) {
+  constexpr int kImg = yskn_q4::kVisImageTokenId;
+  yskn_q4::EngineQwen4 eng((dir / "model.yq4").string(), (dir / "model.ple8").string(), 4096, true, "", 1);
+  const yskn_q4::GridTHW grid{1, 10, 12};  // 5 x 6 = 30 tokens
+  // Text before the image: a short prompt, an image across row 512, one that starts at row 512, one that ends there.
+  for (const int before : {3, 500, 512, 482}) {
+    for (const int earlier : {0, 7}) {  // rows of a text turn before it, with a round that leaves rows pending
+      eng.reset();
+      mtp_calls.clear();
+      device_writes.clear();
+      mtp_vis.clear();
+      trunk_vis_H = nullptr;
+      trunk_vis_n = trunk_vis_before = 0;
+      yskn_mock_cuda::on_write = keep_ints;
+      std::vector<int32_t> all;
+      int32_t tok = 1;
+      if (earlier) {
+        for (int i = 0; i < earlier; ++i) all.push_back(i);
+        tok = eng.prefill(all);
+        verify_accepts = true;
+        require(eng.mtp_round(tok, 100, false).accepted, "MTP round before the image");
+        all.insert(all.end(), {tok, 7});
+      }
+      const int start = static_cast<int>(all.size());
+      std::vector<int32_t> ids;
+      for (int i = 0; i < before; ++i) ids.push_back(i % 100);
+      ids.insert(ids.end(), 30, kImg);
+      for (int i = 0; i < 40; ++i) ids.push_back(50 + i);
+      ids.insert(ids.end(), 30, kImg);
+      for (int i = 0; i < 5; ++i) ids.push_back(20 + i);
+      const std::vector<uint16_t> vis(size_t(60) * 2048);
+      const auto mrope = yskn_q4::compute_mrope_position_ids(std::vector<int64_t>(ids.begin(), ids.end()), {grid, grid});
+      const int delta = static_cast<int>(mrope.mrope_position_delta);
+      require(delta < 0, "the test image does not move the positions");
+      tok = eng.prefill_multimodal(ids, vis.data(), 60, {grid, grid}, {});
+      all.insert(all.end(), ids.begin(), ids.end());
+      for (const bool accept : {true, false, true}) {
+        verify_accepts = accept;
+        const auto r = eng.mtp_round(tok, 100, false);
+        require(r.drafted && r.accepted == accept, "MTP did not draft after an image");
+        all.push_back(tok);
+        if (accept) all.push_back(7);
+        tok = r.tokens[r.n_tokens - 1];
+      }
+      all.push_back(tok);
+      tok = eng.decode_one(tok, false, false);
+      const std::vector<int32_t> more = {tok, 11, 12};  // a text turn after the image
+      tok = eng.prefill(more);
+      all.insert(all.end(), more.begin(), more.end());
+      verify_accepts = false;
+      require(eng.mtp_round(tok, 100, false).drafted, "MTP stopped after a text turn that follows an image");
+      all.push_back(tok);
+
+      int next = 0, n_vis = 0;
+      for (const MtpCall& c : mtp_calls) {
+        require(c.pos == next, "MTP row skipped, repeated or out of order around an image");
+        require(c.next < 0 || c.next == all.at(size_t(c.pos) + 1), "MTP row got the wrong next token around an image");
+        size_t v = 0;
+        for (int r = 0; r < c.rows; ++r) {
+          const int row = c.pos + r, i = row - start;
+          int want[3] = {row, row, row};
+          if (i >= 0 && i < static_cast<int>(ids.size())) {
+            want[0] = start + int(mrope.pos_t[i]);
+            want[1] = start + int(mrope.pos_h[i]);
+            want[2] = start + int(mrope.pos_w[i]);
+          } else if (i >= 0) {
+            for (int& w : want) w = row + delta;
+          }
+          for (int a = 0; a < 3; ++a) {
+            const int got = c.pos3.empty() ? row + c.rope_delta : c.pos3.at(size_t(a) * c.rows + r);
+            require(got == want[a], "MTP row got the wrong M-RoPE position");
+          }
+          if (all.at(size_t(row) + 1) == kImg) {
+            require(v < c.vis.size() && c.vis[v] == std::make_pair(r, n_vis), "MTP row missed the vision embedding of its next token");
+            ++v;
+            ++n_vis;
+          }
+        }
+        require(v == c.vis.size(), "MTP row got a vision embedding for a text token");
+        next += c.rows;
+      }
+      require(n_vis == 60, "MTP did not see every vision embedding");
+      require(next == static_cast<int>(all.size()) - 1, "MTP rows do not reach the position after an image");
+      yskn_mock_cuda::on_write = nullptr;
+    }
+  }
+  std::puts("Qwen4 MTP: image rows passed");
+}
+
 void test_mtp_rows(const std::filesystem::path& dir) {
   write_mtp_fixture(dir);
   reset(0, true);
@@ -683,6 +808,7 @@ void test_mtp_rows(const std::filesystem::path& dir) {
       require(!eng.mtp_round(3, 1, false).drafted, "MTP exceeded the token budget");
     }
   }
+  test_mtp_image_rows(dir);
   unsetenv("YSKN_Q4_MTP");
   yskn_mock_cuda::on_read = nullptr;
   require(yskn_mock_cuda::total_live() == 0, "MTP engine leaked CUDA resources");
