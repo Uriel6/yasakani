@@ -27,28 +27,14 @@ freed VRAM on experts: pin the host expert layer count (for example,
 
 ## Example measurements
 
-Linux, RTX 3080 Ti 12 GB, max context 196608; median tokens/s over two
-repetitions. Host expert layers 12 and expert cache 512 unless noted.
-Parity means the same greedy output as A.
+Linux, RTX 3080 Ti 12 GB. Median tok/s over three repetitions, max context 196608, 12 host expert layers, expert cache 512. Parity means the same greedy output as `off`.
 
-| Variant | VRAM used/free MiB | Prefill 32K | Prefill 128K | Decode 32K | Decode 128K | Parity |
+| variant | VRAM used/free MiB | prefill 32K | prefill 128K | decode 32K | decode 128K | parity |
 |---|---:|---:|---:|---:|---:|---|
-| A off | 11576/353 | 2539.38 | 2143.79 | 121.92 | 104.64 | baseline |
-| B window:32K | 10710/1219 | 2521.81 | 1800.89 | 121.20 | 86.09 | yes |
-| C all | 10538/1391 | 1749.85 | 1285.91 | 114.63 | 93.38 | yes |
-| D all + host layers auto, cache auto | 11653/276 | 1933.18 | 1371.30 | 118.69 | 97.21 | yes |
-
-The 128K decode of B did not reproduce. A second run on the same card
-(v0.7.8 port, two repetitions, same output as `off` in every variant):
-
-| Variant | Engine VRAM MiB | Prefill 128K | Decode 128K |
-|---|---:|---:|---:|
-| off | 10756 | 2151 | 101.5 |
-| window:64K | 10060 | 2027 | 103.0 |
-| window:32K | 9888 | 1863 | 102.4 |
-
-Both runs predate the split CUDA prefill of #136, which changed the same
-attention code; they have not been repeated on top of it.
+| off | 11193/736 | 2490 | 2125 | 119.2 | 103.8 | baseline |
+| window:64K | 10497/1432 | 2474 | 2012 (-5.3 %) | 118.8 | 101.4 (-2.3 %) | yes |
+| window:32K | 10327/1602 | 2472 | 1851 (-12.9 %) | 118.5 | 101.2 (-2.5 %) | yes |
+| all | 10155/1774 | 1766 | 1320 (-37.9 %) | 116.3 | 101.2 (-2.5 %) | yes |
 
 ## Acknowledgements
 
